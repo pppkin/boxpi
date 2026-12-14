@@ -369,7 +369,11 @@ pub fn batch(args: &[OsString]) -> Result<i32, String> {
     c.check("overlay uppers hidden", n == 0, &format!("{n} entries"));
 
     // --- IPC --------------------------------------------------------------
-    let bus = Path::new("/run/user/1000/bus");
+    // Derive the runtime dir from the real uid instead of hardcoding 1000:
+    // then the probe checks the same path bwrap actually binds on any machine.
+    let run_user = format!("/run/user/{}", unsafe { libc::getuid() });
+    let bus = PathBuf::from(&run_user).join("bus");
+    let bus = bus.as_path();
     let connected = UnixStream::connect(bus).is_ok();
     if c.expect_portals {
         c.check("session bus reachable (proxy)", connected, "filtered proxy");
@@ -477,7 +481,7 @@ pub fn batch(args: &[OsString]) -> Result<i32, String> {
 
     // --- network ----------------------------------------------------------
     if c.expect_net_off {
-        let r = UnixStream::connect("/run/user/1000/pipewire-0");
+        let r = UnixStream::connect(PathBuf::from(&run_user).join("pipewire-0"));
         let _ = r;
         let reachable = std::net::TcpStream::connect_timeout(
             &"127.0.0.1:7654".parse().unwrap(),

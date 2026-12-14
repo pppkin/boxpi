@@ -857,7 +857,13 @@ mod tests {
     }
 
     fn base_profile() -> Profile {
-        toml::from_str(BUILTIN_PROFILES[2].1).unwrap() // agent
+        // Look the profile up by name: indexing into BUILTIN_PROFILES silently
+        // picks the wrong profile whenever the table is reordered.
+        let (_, text) = BUILTIN_PROFILES
+            .iter()
+            .find(|(n, _)| *n == "agent")
+            .expect("agent profile is built in");
+        toml::from_str(text).unwrap()
     }
 
     #[test]
