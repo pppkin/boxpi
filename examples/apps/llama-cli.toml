@@ -1,0 +1,9 @@
+# llama.cpp (Vulkan backend)
+#
+# The model directory needs no grant: reads go through the overlay straight to the
+# real file (no copy-up). Add passthrough only to share the shader cache.
+# Measured in-box: --list-devices shows Vulkan0 = AMD RADV VANGOGH (11.9 GiB).
+# Usage: llama-cli -m /path/model.gguf -ngl 99 -n 64 -p "..."
+profile     = "agent"
+passthrough = ["~/.cache/mesa_shader_cache"]
+note        = "llama-cli: -ngl 99 offloads everything to Vulkan; the model is read straight from the real directory"

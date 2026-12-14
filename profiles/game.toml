@@ -1,0 +1,17 @@
+home = "overlay-persist"
+display = "wayland+x11"
+dbus = "none"
+audio = "full"
+input = "joystick"
+net = "host"
+seccomp = "std"
+devices = ["gpu", "snd"]
+mask_exec = "sudo"
+rw = [
+  "~/Games",
+  "~/.local/share/Steam",
+  "~/.steam",
+  "~/.wine",
+  "~/.config/unity3d",
+  "~/Documents/My Games",
+]

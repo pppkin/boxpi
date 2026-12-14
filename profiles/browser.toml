@@ -1,0 +1,23 @@
+# Headless browser posture: lets Chromium/Firefox use their own userns sandbox.
+#
+# Why a separate profile: the SUID helper cannot work inside the box (nosuid), so
+# Chromium refuses to start at all. Only by allowing nested userns + installing
+# no seccomp can its namespace sandbox come up (it needs unshare/pivot_root/mount).
+# Cost (docs/boundary.md A15): larger kernel attack surface, and no syscall layer
+# of our own either.
+# Usage: chromium --disable-setuid-sandbox --headless=new --user-data-dir=/tmp/cr ...
+home = "overlay-persist"
+display = "none"
+dbus = "none"
+audio = "none"
+input = "none"
+net = "host"
+seccomp = "off"
+userns = "allow"
+devices = ["gpu-render"]
+mask_exec = "sudo"
+rw = []
+mem_max = "12G"
+tasks_max = 2048
+tmpfs_size = "2G"
+fsize = "8G"

@@ -1,0 +1,176 @@
+# boxpi
+
+**bubblewrap 沙盒的 policy 编译器、启动器与边界自测器。**
+
+输入一个 profile 文件，输出一条 `bwrap` 命令行 —— 外加 shell 脚本做不到的那些事：
+编译好的 seccomp 过滤器、启动时才存在的对象（wayland socket 名、手柄节点、dbus 代理
+socket）、每个 app 的 overlay 租约，以及一套能在你机器上重新证明边界的探针。
+
+[English](README.md) | 中文
+
+## 背景
+
+跑一个下载来的二进制、一个 AI agent、一个游戏 mod、一段构建脚本，等于把你的 SSH 密钥、
+session bus、剪贴板和 dotfiles 一起交出去。容器要求你先把程序打包好；手写的 bwrap
+包装脚本只能照顾一个程序，然后就烂在那里。
+
+boxpi 不发明隔离机制：隔离由 bubblewrap 负责。boxpi 把"这个程序能读什么、能写什么、
+能连什么"变成一份可 review 的数据文件，并让其中每一条断言都可验证。
+
+边界本身（威胁模型、掩蔽清单、已接受缺口）在
+[docs/boundary.zh.md](docs/boundary.zh.md)。代码是它的实现；两者冲突时以文档为准。
+
+## 目标
+
+- **宿主文件系统永不被写**，除非走显式 `rw` 授权。
+- **机密在盒内是空内容**，而不是不存在的路径 —— 被掩蔽的 `~/.ssh` 是一个可读的空目录。
+- **能力枚举式授予**：没有 session bus、没有容器 socket、没有 `sudo`、没有 `uinput`，
+  没有嵌套 user namespace —— 除非 profile 明确给了。
+- **fail closed**：配置里的未知键、命令行上的未知选项、互相冲突的规则，都是硬错误而不是警告。
+- **可以证明**：`boxpi probe` 打印红绿表，而不是让你相信摘要。
+
+## 理念
+
+三条轴，三个不同的默认值：
+
+| 轴 | 默认 | 理由 |
+|---|---|---|
+| 读 | 全开（`/` 与 `$HOME` 可读） | 读错文件是浪费时间，不会毁掉一台机器 |
+| 写 | 只进 overlay upper 或显式 `rw` | "禁止写什么"是无穷集合，"允许写什么"是有限集合 |
+| IPC / 设备 | 枚举式授予，未枚举即不存在 | 横向控制（dbus、systemd、X11、podman）才是真正的攻击面 |
+
+所以命令行只能**增加**能力，永远不能放宽掩蔽。没有 `--no-mask-ssh`。解封意味着改 profile
+文件，也就意味着它会出现在 diff 里。
+
+## 它给你什么
+
+| 轴 | 默认 |
+|---|---|
+| 读 | 全部可读，减去机密清单 |
+| 写 | 进 overlay upper 或 `rw` 授权；宿主 `$HOME` 不被触碰 |
+| 机密 | `~/.ssh`、`~/.gnupg`、`~/.aws` … 在盒内**内容为空** |
+| 执行面 | rc 文件 / autostart / systemd user unit 可读，写入失败或消失 |
+| IPC | 无 session dbus、无 docker/podman socket、无 `sudo`/`pkexec`、无 `uinput` |
+| 内核面 | 新 pid/ipc/net/uts/user ns、`CapEff=0`、关嵌套 userns、seccomp 砍掉 `ptrace`/`keyctl`/`mount`/`open_by_handle_at` |
+| 环境变量 | `--clearenv` + 白名单；`*_TOKEN` / `*_API_KEY` / `SSH_AUTH_SOCK` 一律不继承 |
+
+## 用法
+
+```bash
+boxpi run agent  -- ./some-untrusted-binary      # 关进盒子，状态按 key 持久化
+boxpi run game   -- steam
+boxpi run agent  --dry-run -- ./game            # 只打印摘要与 bwrap argv
+boxpi probe agent                               # 边界自测（红绿表）
+boxpi doctor                                    # 依赖与能力探测
+boxpi du                                        # 每个 persist key 的体积
+boxpi forget game:steam                         # 丢掉某个 key 的状态
+```
+
+profiles：`game` / `agent-gui` / `browser` / `productivity` / `agent` / `untrusted`。
+完整选项见 `boxpi --help`。
+
+几个容易踩的点：
+
+```bash
+# 不需要 display 的 GPU 计算：agent 档默认已给 /dev/dri/renderD*
+boxpi run agent -- ./inference --ngl 99
+
+# 要画窗口？那同时把宿主剪贴板交出去了（A3，已实测）。
+boxpi run agent-gui -- cargo run
+
+# 想让会话与宿主共享，而不是埋进 overlay
+boxpi run agent --passthrough ~/.pi -- pi
+```
+
+`boxpi probe <profile>` 会把沙盒跑两遍：一遍跑边界检查批处理，一遍把 GPU 自检 helper
+当作 payload。GPU 检查不是 `vulkaninfo` —— 它真的提交一个 4096 元素的 compute shader
+并校验结果，再建 EGL surfaceless 的 GL context、清屏、读回一个像素。这样"GPU 悄悄掉回
+llvmpipe"才会被抓出来，而不是被发出去。
+
+## 配置
+
+```
+~/.config/boxpi/profiles/<name>.toml          整档覆盖内置 profile
+~/.config/boxpi/apps/<key>.toml               兼容性补丁（只能追加）
+~/.local/state/boxpi/<key>/{upper,work,home}  每个 persist key 的 overlay 状态
+~/.local/state/boxpi/log/<ts>-<key>.json      审计日志（保留最近 200 条）
+```
+
+`apps/<program>.toml` 是**兼容性补丁，不是 profile**：
+
+| 字段 | 含义 |
+|---|---|
+| `profile` | 可选；表示"这份补丁是按那个姿态 review 的"，不一致就拒跑 |
+| `passthrough` | 真实绑定宿主目录（可写），排在掩蔽**之前** |
+| `rw` | 普通可写授权，排在掩蔽**之后**（数据目录） |
+| `devices` | 追加设备（只能加） |
+| `env` | 追加环境变量（字面量，展开 `~/`，不继承宿主） |
+| `narrow` + `reason` | app 作用域解封默认机密掩蔽：必须具名到文件、必须写理由，私钥类永不可解封 |
+
+```toml
+# ~/.config/boxpi/apps/pi.toml
+profile     = "agent"
+passthrough = ["~/.pi"]                        # 会话与宿主共享
+narrow      = ["~/.pi/agent/auth.json"]        # 只对这个 app 生效
+reason      = "盒内 pi 需要自己的凭据才能起模型"
+env         = { PI_CODING_AGENT_SESSION_DIR = "~/.pi/agent/sessions" }
+rw          = ["~/Projects"]
+```
+
+`passthrough` 是状态共享，不是安全特性：宿主与盒内写同一个目录。对不信任的程序应该用
+overlay，而不是 passthrough。
+
+另外注意 `home = "overlay-persist"` 意味着写入落在 `~/.local/state/boxpi/<key>/upper`，
+宿主看不到。`boxpi run` 退出时会报告数量与主要落点；要改回真实目录就用 `--passthrough`
+（共享整个目录）或 `narrow`（解封单个文件）。
+
+## 资源上限
+
+| 层 | 兜住 | 怎么设 |
+|---|---|---|
+| `systemd-run --user --scope`：`MemoryMax` / `MemorySwapMax=0` / `TasksMax` / `CPUQuota` | 内存、fork bomb、CPU | profile 的 `mem_max`/`tasks_max`/`cpu_quota`，或 `--mem/--tasks/--cpu` |
+| bwrap `--size` 作用于 `/tmp`、`/var/tmp` | 临时目录被写满 | profile 的 `tmpfs_size` |
+| `RLIMIT_FSIZE` / `RLIMIT_CORE=0` / `RLIMIT_NOFILE` | 单个巨型文件、core dump、fd 耗尽 | profile 的 `fsize`/`nofile` |
+
+默认值：`untrusted` 2G/256/512M/1G；`agent*` / `browser` / `productivity`
+12G/2048/2G/8G；`game` 不限。`MemorySwapMax=0` 是必须的：本机开着 zram，只设
+`MemoryMax` 时 4G 申请能成功。终止不是即时的 —— 取决于 `systemd-oomd`
+（SIGTERM → 143）还是内核 OOM killer（SIGKILL → 137）。
+
+## 依赖
+
+`bwrap`（bubblewrap）、非特权 user namespace（建议内核 ≥ 6.10，这样才能关掉嵌套
+userns）、可选 `xdg-dbus-proxy`（`dbus = "portals"`）与 `Xwayland`
+（`display = "wayland+x11"`）。`boxpi doctor` 会把每一条标成 ok / MISSING。
+
+## 开发
+
+```bash
+cargo build
+cargo test                 # policy 解析 + seccomp 程序结构
+./target/debug/boxpi doctor
+./target/debug/boxpi probe agent
+```
+
+```
+src/policy.rs          profile / 掩蔽表 / 解析（数据层）
+src/backend/bwrap.rs   Spec -> argv（挂载顺序 = boundary.md I4）
+src/seccomp.rs         手写 cBPF，无 libseccomp 依赖
+src/portals.rs         xdg-dbus-proxy 接口级白名单
+src/probe.rs           边界自测（宿主半 + 盒内半）
+src/state.rs           overlay 租约(flock) / du / forget / 审计日志
+src/envs.rs            环境变量白名单
+src/doctor.rs          依赖与能力探测
+```
+
+## 现状与缺口
+
+- `seatbelt`（macOS）后端只有 trait 与一张映射表；macOS 没有 overlayfs
+  （boundary.md §6.5）。
+- `dbus = "portals"` 放行 FileChooser/OpenURI/Settings/Notification/Inhibit/
+  ProxyResolver/Request。ScreenCast、RemoteDesktop、InputCapture、Location、
+  Camera 永不放行。
+- X11 只以盒内嵌套 Xwayland 的形式存在；它解决 X 客户端互相监听，不解决剪贴板。
+- `audio = "full"` 包含麦克风；仅输出模式未实现。
+- `std` 档的 seccomp 不覆盖 32 位（multilib）载荷，`strict` 档直接杀。
+- `boxpi learn`（从 trace 推导 `apps/*.toml`）未实现。

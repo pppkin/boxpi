@@ -1,0 +1,14 @@
+home = "overlay-ephemeral"
+display = "none"
+dbus = "none"
+audio = "none"
+input = "none"
+net = "none"
+seccomp = "strict"
+devices = []
+mask_exec = "sudo"
+rw = []
+mem_max = "2G"
+tasks_max = 256
+tmpfs_size = "512M"
+fsize = "1G"

@@ -1,0 +1,11 @@
+# ffmpeg: VCN hardware encode/decode, Vulkan filters
+#
+# The render node alone is enough (the agent profile already grants renderD128):
+#   ffmpeg -init_hw_device vaapi=va:/dev/dri/renderD128 \
+#          -f lavfi -i testsrc=size=640x480:rate=30 -t 2 \
+#          -vf format=nv12,hwupload -c:v h264_vaapi out.mp4
+# Measured in-box: rc=0 (h264_vaapi hardware encoding).
+profile     = "agent"
+passthrough = ["~/.cache/mesa_shader_cache"]
+rw          = ["~/Videos", "~/Music"]
+note        = "ffmpeg: for VAAPI hardware encoding use -init_hw_device vaapi=va:/dev/dri/renderD128"

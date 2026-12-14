@@ -1,0 +1,17 @@
+# agent + graphics: for work that has to render or show a window (game dev, web
+# UI, shader debugging). Cost: docs/boundary.md A3 -- display=wayland means any
+# process in the box can read the host clipboard.
+home = "overlay-persist"
+display = "wayland"
+dbus = "none"
+audio = "none"
+input = "none"
+net = "host"
+seccomp = "std"
+devices = ["gpu-render"]
+mask_exec = "sudo"
+rw = []
+mem_max = "12G"
+tasks_max = 2048
+tmpfs_size = "2G"
+fsize = "8G"

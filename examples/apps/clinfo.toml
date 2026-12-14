@@ -1,0 +1,4 @@
+# OpenCL self-check: rusticl works on RADV (measured in-box: Device Name =
+# AMD Custom GPU 0405, OpenCL 3.1, 8 CUs)
+profile = "agent"
+note    = "clinfo: OpenCL 3.1 via rusticl, only needs renderD128"

@@ -1,0 +1,14 @@
+home = "overlay-persist"
+display = "none"
+dbus = "none"
+audio = "none"
+input = "none"
+net = "host"
+seccomp = "strict"
+devices = ["gpu-render"]
+mask_exec = "sudo"
+rw = []
+mem_max = "12G"
+tasks_max = 2048
+tmpfs_size = "2G"
+fsize = "8G"

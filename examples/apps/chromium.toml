@@ -1,0 +1,20 @@
+# Chromium family (chromium / brave / vivaldi / edge)
+#
+# Two ways to run it, at different cost:
+#
+#  A) browser profile -> the browser's *own* namespace sandbox works (renderers land
+#     in their own userns)
+#     boxpi run browser -- chromium --disable-setuid-sandbox --headless=new --user-data-dir=/tmp/cr ...
+#     Why: the SUID helper cannot work in the box (nosuid), so Chromium aborts;
+#     --disable-setuid-sandbox makes it use the userns sandbox instead, which needs
+#     nested userns enabled and no seccomp.
+#
+#  B) agent profile -> --no-sandbox is mandatory (the browser's inner sandbox is
+#     gone); only for pages you trust or serve yourself
+#     boxpi run agent -- chromium --no-sandbox --headless=new ...
+#
+# Both measured: headless screenshots are byte-identical to the same command run
+# on the host.
+passthrough = ["~/.cache/mesa_shader_cache"]
+rw          = ["~/Downloads"]
+note        = "browser profile: --disable-setuid-sandbox (keeps the inner sandbox); agent profile: --no-sandbox only"

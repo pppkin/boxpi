@@ -1,0 +1,10 @@
+# firefox headless
+#
+# The box prints "Sandbox: CanCreateUserNamespace() clone() failure: ENOSPC" -- that
+# is expected: nested userns is disabled. Firefox only warns, it does not exit, and
+# headless screenshots work (measured).
+# The directory given to --profile must already exist (firefox will not create it).
+profile     = "agent"
+passthrough = ["~/.cache/mesa_shader_cache"]
+rw          = ["~/Downloads"]
+note        = "firefox --headless --profile <existing dir> --screenshot out.png about:blank"
