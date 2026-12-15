@@ -8,6 +8,7 @@ audio = "none"
 input = "none"
 net = "host"
 seccomp = "std"
+cache = "shared"
 devices = ["gpu-render"]
 mask_exec = "sudo"
 rw = []

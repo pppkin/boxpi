@@ -123,10 +123,34 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
             a.bind_rw(&dirs.apphome, &spec.host_home);
         }
     }
-    // passthrough: real host state, mounted *before* masks so that a shared
-    // directory can still have individual files locked down.
+    // Host path grants: real binds (passthrough, shared caches, rw) and ro
+    // views. Mounted broad-to-narrow before the masks so the more specific
+    // grant wins (e.g. ro ~/.pi + rw ~/.pi/agent/sessions, or the reverse),
+    // while secret/exec masks still override everything below.
+    let mut host_grants: Vec<(usize, bool, &Path)> = Vec::new();
     for p in &spec.passthrough {
-        a.bind_rw(p, p);
+        host_grants.push((p.components().count(), true, p.as_path()));
+    }
+    for p in &spec.shared_caches {
+        host_grants.push((p.components().count(), true, p.as_path()));
+    }
+    for p in &spec.ro {
+        host_grants.push((p.components().count(), false, p.as_path()));
+    }
+    for p in &spec.rw {
+        host_grants.push((p.components().count(), true, p.as_path()));
+    }
+    host_grants.sort_by_key(|(depth, _, p)| (*depth, *p));
+    for (_, writable, p) in host_grants {
+        if writable {
+            a.bind_rw(p, p);
+        } else if p.is_dir() {
+            // ro view: reads from the host, writes vanish into a tmp-overlay.
+            a.flag_path("--overlay-src", p);
+            a.flag_path("--tmp-overlay", p);
+        } else {
+            a.bind_ro(p, p);
+        }
     }
     // hide every app's overlay upper (they live under $HOME and would otherwise
     // be readable/tamperable from inside the box)
@@ -173,10 +197,6 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         a.bind_rw(p, p);
     }
 
-    // ---- writable grants --------------------------------------------------
-    for p in &spec.rw {
-        a.bind_rw(p, p);
-    }
 
     // ---- devices ----------------------------------------------------------
     let dri = Path::new("/dev/dri");
@@ -307,6 +327,10 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         program: PathBuf::from("bwrap"),
         args: a.0,
         inherit,
+        notes: Vec::new(),
+        home_label: None,
+        clear_env: false,
+        cleanup: Vec::new(),
     })
 }
 

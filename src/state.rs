@@ -186,6 +186,7 @@ pub struct LogEntry<'a> {
     pub dbus: &'a str,
     pub net: &'a str,
     pub seccomp: &'a str,
+    pub cache: &'a str,
     pub degraded: Option<&'a str>,
     pub argv: Vec<String>,
     pub exit_code: Option<i32>,

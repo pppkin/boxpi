@@ -1,10 +1,11 @@
 # boxpi
 
-**bubblewrap 沙盒的 policy 编译器、启动器与边界自测器。**
+**bubblewrap（Linux）与 Seatbelt（macOS）沙盒的 policy 编译器、启动器与边界自测器。**
 
-输入一个 profile 文件，输出一条 `bwrap` 命令行 —— 外加 shell 脚本做不到的那些事：
-编译好的 seccomp 过滤器、启动时才存在的对象（wayland socket 名、手柄节点、dbus 代理
-socket）、每个 app 的 overlay 租约，以及一套能在你机器上重新证明边界的探针。
+输入一个 profile 文件，输出一条后端命令行 —— Linux 上是 `bwrap`，macOS 上是
+`sandbox-exec` —— 外加 shell 脚本做不到的那些事：编译好的 seccomp 过滤器（Linux）、
+启动时才存在的对象（wayland socket 名、手柄节点、dbus 代理 socket）、每个 app 的
+overlay 租约，以及一套能在你机器上重新证明边界的探针。
 
 [English](README.md) | 中文
 
@@ -14,8 +15,9 @@ socket）、每个 app 的 overlay 租约，以及一套能在你机器上重新
 session bus、剪贴板和 dotfiles 一起交出去。容器要求你先把程序打包好；手写的 bwrap
 包装脚本只能照顾一个程序，然后就烂在那里。
 
-boxpi 不发明隔离机制：隔离由 bubblewrap 负责。boxpi 把"这个程序能读什么、能写什么、
-能连什么"变成一份可 review 的数据文件，并让其中每一条断言都可验证。
+boxpi 不发明隔离机制：Linux 上隔离由 bubblewrap 负责，macOS 上由
+`sandbox-exec` / Seatbelt 负责。boxpi 把"这个程序能读什么、能写什么、能连什么"
+变成一份可 review 的数据文件，并让其中每一条断言都可验证。
 
 边界本身（威胁模型、掩蔽清单、已接受缺口）在
 [docs/boundary.zh.md](docs/boundary.zh.md)。代码是它的实现；两者冲突时以文档为准。
@@ -23,7 +25,8 @@ boxpi 不发明隔离机制：隔离由 bubblewrap 负责。boxpi 把"这个程�
 ## 目标
 
 - **宿主文件系统永不被写**，除非走显式 `rw` 授权。
-- **机密在盒内是空内容**，而不是不存在的路径 —— 被掩蔽的 `~/.ssh` 是一个可读的空目录。
+- **机密在盒内不可读或为空内容**，绝不会被继承 —— Linux 上被掩蔽的 `~/.ssh`
+  是一个可读的空目录；macOS 没有 overlayfs，Seatbelt 改为以 EPERM 拒绝读取（boundary.md §6.5）。
 - **能力枚举式授予**：没有 session bus、没有容器 socket、没有 `sudo`、没有 `uinput`，
   没有嵌套 user namespace —— 除非 profile 明确给了。
 - **fail closed**：配置里的未知键、命令行上的未知选项、互相冲突的规则，都是硬错误而不是警告。
@@ -78,14 +81,17 @@ boxpi run agent -- ./inference --ngl 99
 # 要画窗口？那同时把宿主剪贴板交出去了（A3，已实测）。
 boxpi run agent-gui -- cargo run
 
-# 想让会话与宿主共享，而不是埋进 overlay
-boxpi run agent --passthrough ~/.pi -- pi
+# 想让 pi 的运行时状态与宿主共享，同时宿主配置/扩展保持只读
+boxpi run agent --app pi -- pi
 ```
 
 `boxpi probe <profile>` 会把沙盒跑两遍：一遍跑边界检查批处理，一遍把 GPU 自检 helper
 当作 payload。GPU 检查不是 `vulkaninfo` —— 它真的提交一个 4096 元素的 compute shader
-并校验结果，再建 EGL surfaceless 的 GL context、清屏、读回一个像素。这样"GPU 悄悄掉回
-llvmpipe"才会被抓出来，而不是被发出去。
+并校验结果，再建 EGL surfaceless 的 GL context、清屏、读回一个像素（macOS 上则编译
+Metal kernel、dispatch 并离屏渲染读回）。macOS 还会额外跑 AppKit 窗口 + 自己视图 PNG
+截图 helper：display profile 必须连上 WindowServer 并产出 PNG，`display = "none"`
+必须 fail closed。这样"GPU 悄悄掉回 llvmpipe"或"display 悄悄没了"才会被抓出来，而不
+是被发出去。
 
 ## 配置
 
@@ -102,7 +108,8 @@ llvmpipe"才会被抓出来，而不是被发出去。
 |---|---|
 | `profile` | 可选；表示"这份补丁是按那个姿态 review 的"，不一致就拒跑 |
 | `passthrough` | 真实绑定宿主目录（可写），排在掩蔽**之前** |
-| `rw` | 普通可写授权，排在掩蔽**之后**（数据目录） |
+| `ro` | 只读宿主视图：读宿主内容，写入永远落不到宿主（Linux tmp-overlay / macOS symlink + deny） |
+| `rw` | 普通可写授权（数据目录）。嵌套的 `ro`/`rw` 按路径深度排序，更具体的那条生效 |
 | `devices` | 追加设备（只能加） |
 | `env` | 追加环境变量（字面量，展开 `~/`，不继承宿主） |
 | `narrow` + `reason` | app 作用域解封默认机密掩蔽：必须具名到文件、必须写理由，私钥类永不可解封 |
@@ -110,15 +117,23 @@ llvmpipe"才会被抓出来，而不是被发出去。
 ```toml
 # ~/.config/boxpi/apps/pi.toml
 profile     = "agent"
-passthrough = ["~/.pi"]                        # 会话与宿主共享
+ro          = ["~/.pi", "~/.pi/agent/extensions", "~/.pi/agent/settings.json", "~/.pi/agent/AGENTS.md"]
+rw          = ["~/.pi/agent", "~/Projects"]     # 运行时状态；ro 子路径仍受保护
 narrow      = ["~/.pi/agent/auth.json"]        # 只对这个 app 生效
 reason      = "盒内 pi 需要自己的凭据才能起模型"
-env         = { PI_CODING_AGENT_SESSION_DIR = "~/.pi/agent/sessions" }
-rw          = ["~/Projects"]
 ```
 
-`passthrough` 是状态共享，不是安全特性：宿主与盒内写同一个目录。对不信任的程序应该用
-overlay，而不是 passthrough。
+`passthrough` 是状态共享，不是安全特性：宿主与盒内写同一个目录。对 pi 这类工具优先用
+`ro` + 更窄的 `rw` 子目录：宿主的扩展、设置和 `AGENTS.md` 保持只读，只共享会话/缓存。
+对不信任的程序应该用 overlay，而不是 passthrough。
+
+profile 还可以设 `cache = "private" | "shared"`（默认 `private`）。`shared` 会把已存在的
+包管理器缓存目录（`~/.cache/pip`、`~/.cache/uv`、`~/.cache/node-gyp`、
+`~/.npm/_cacache`、`~/.cargo/registry`、`~/.cargo/git`、`~/.bun/install/cache`、
+Homebrew/pnpm 缓存等）以宿主持久可写方式共享（macOS 私有 HOME 里也会建立符号链接）；
+`mask_read` 仍然压过共享缓存。`agent` 与
+`agent-gui` 用 `shared`；`browser`、`productivity`、`game`、`untrusted` 保持
+`private`。
 
 另外注意 `home = "overlay-persist"` 意味着写入落在 `~/.local/state/boxpi/<key>/upper`，
 宿主看不到。`boxpi run` 退出时会报告数量与主要落点；要改回真实目录就用 `--passthrough`
@@ -139,23 +154,34 @@ overlay，而不是 passthrough。
 
 ## 依赖
 
-`bwrap`（bubblewrap）、非特权 user namespace（建议内核 ≥ 6.10，这样才能关掉嵌套
-userns）、可选 `xdg-dbus-proxy`（`dbus = "portals"`）与 `Xwayland`
-（`display = "wayland+x11"`）。`boxpi doctor` 会把每一条标成 ok / MISSING。
+Linux：`bwrap`（bubblewrap）、非特权 user namespace（建议内核 ≥ 6.10，这样才能关掉
+嵌套 userns）、可选 `xdg-dbus-proxy`（`dbus = "portals"`）与 `Xwayland`
+（`display = "wayland+x11"`）。
+
+macOS：系统自带的 `/usr/bin/sandbox-exec`（Seatbelt）与 `/usr/bin/env`。
+macOS 没有 overlayfs、mount/pid/net namespace、seccomp、Wayland/X11 或 systemd cgroup，
+所以 `home = "overlay-persist"` 映射为 `dir-persist`，对被掩蔽/执行面路径的写入以
+EPERM 失败而不是"写消失"，资源限制仅剩 rlimit。`devices` 的 GPU 授权映射为 IOKit +
+Metal 着色器编译服务（compute/离屏渲染不需要 display）；`display != none` 映射为
+WindowServer 连接，但 pasteboard 仍拒绝，全局截屏仍由 TCC Screen Recording 管控。每条
+映射都会打印在启动摘要里并由 `boxpi probe` 重新验证。
+
+`boxpi doctor` 会把依赖标成 ok / MISSING（Linux 专属能力在 macOS 上标 INFO）。
 
 ## 开发
 
 ```bash
 cargo build
-cargo test                 # policy 解析 + seccomp 程序结构
+cargo test                 # policy 解析 + seatbelt profile 结构（Linux 另含 seccomp）
 ./target/debug/boxpi doctor
 ./target/debug/boxpi probe agent
 ```
 
 ```
 src/policy.rs          profile / 掩蔽表 / 解析（数据层）
-src/backend/bwrap.rs   Spec -> argv（挂载顺序 = boundary.md I4）
-src/seccomp.rs         手写 cBPF，无 libseccomp 依赖
+src/backend/bwrap.rs   Spec -> argv（挂载顺序 = boundary.md I4）        [Linux]
+src/backend/seatbelt.rs Spec -> SBPL profile + sandbox-exec argv          [macOS]
+src/seccomp.rs         手写 cBPF，无 libseccomp 依赖                      [Linux]
 src/portals.rs         xdg-dbus-proxy 接口级白名单
 src/probe.rs           边界自测（宿主半 + 盒内半）
 src/state.rs           overlay 租约(flock) / du / forget / 审计日志
@@ -165,8 +191,12 @@ src/doctor.rs          依赖与能力探测
 
 ## 现状与缺口
 
-- `seatbelt`（macOS）后端只有 trait 与一张映射表；macOS 没有 overlayfs
-  （boundary.md §6.5）。
+- `seatbelt`（macOS）后端已实现（`sandbox-exec -p` SBPL）。macOS 没有
+  overlayfs：`overlay-persist` 映射为 `dir-persist`，`overlay-ephemeral` 映射为
+  启动时清空的全新私有 HOME；真实 `$HOME` 永不变可写。被掩蔽路径读取以 EPERM 失败
+  （不是空内容），执行面写入以 EPERM 失败；Wayland/X11/dbus-portals/seccomp/userns
+  是 Linux 专属，在 macOS 上不授予任何能力（各自打印说明）。容器 socket 在文件层与
+  Unix socket 网络层都被拒绝。
 - `dbus = "portals"` 放行 FileChooser/OpenURI/Settings/Notification/Inhibit/
   ProxyResolver/Request。ScreenCast、RemoteDesktop、InputCapture、Location、
   Camera 永不放行。
@@ -174,3 +204,17 @@ src/doctor.rs          依赖与能力探测
 - `audio = "full"` 包含麦克风；仅输出模式未实现。
 - `std` 档的 seccomp 不覆盖 32 位（multilib）载荷，`strict` 档直接杀。
 - `boxpi learn`（从 trace 推导 `apps/*.toml`）未实现。
+- macOS 私有 HOME 下，`$HOME` 内的显式 `passthrough`/`ro`/`rw`/`narrow` 授权
+  （包括 profile `cache = "shared"` 的包缓存）会 symlink 进私有 HOME，使
+  `$HOME/.pi` 保持 Linux 语义；已存在的容器本地条目会改名为
+  `<name>.boxpi-local` 而非删除。`ro` symlink 读宿主内容但写入永远落不到宿主。
+- macOS GPU/display 已端到端实测：Metal compute + 离屏渲染（受 `devices` GPU 授权
+  控制，`untrusted` 无设备）、display profile 可开 AppKit 窗口并渲染自己视图 PNG、
+  `display = "none"` 对 WindowServer fail closed。即使有 display，pasteboard 仍不可达；
+  全局桌面截图（`screencapture`）仍需 TCC Screen Recording，boxpi 永不代授。
+  LaunchServices（`open` / `launchservicesd`）保持拒绝，避免盒内进程请宿主启动
+  未沙盒化应用；需要它的应用（例如 Firefox headless）在 macOS 上 fail closed。
+- macOS Seatbelt 没有 cgroup 内存/任务/CPU 限制：`mem_max`/`tasks_max`/
+  `cpu_quota` 与 `tmpfs_size` 是 Linux 专属并打印 note；`fsize`/`nofile`/`core`
+  rlimit 仍然生效。`net = "host"` 下可达宿主 localhost 服务（与 Linux 的 A5 相同）；
+  跑不信任程序用 `net = "none"`。

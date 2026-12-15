@@ -13,6 +13,7 @@ audio = "none"
 input = "none"
 net = "host"
 seccomp = "off"
+cache = "private"
 userns = "allow"
 devices = ["gpu-render"]
 mask_exec = "sudo"

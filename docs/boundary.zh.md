@@ -1,4 +1,4 @@
-# boxpi 安全边界 v1（Linux / bubblewrap 0.13.1）
+# boxpi 安全边界 v1（Linux bubblewrap 0.13.1 + macOS Seatbelt）
 
 > 状态：**已冻结的讨论结论**。实现必须满足下面的不变式；与之冲突的代码是 bug。
 > 所有实测结论的来源环境：CachyOS / kernel 7.3.8-cachyos / bwrap 0.13.1 /
@@ -15,9 +15,9 @@
 | 图形 | **只做 Wayland**；需要 X 时在盒内起**嵌套 Xwayland** |
 | 网络 | **默认 host**；`--net none` 是手动降级 |
 | 形态 | **只做 CLI**（`boxpi run/probe/doctor/du/forget`），无 GUI、无托盘 |
-| 后端 | **v1 只有 `bwrap`**；`seatbelt` 只留 `trait Backend` 与映射文档，不实现 |
+| 后端 | **Linux 用 `bwrap`，macOS 用 `seatbelt`（`sandbox-exec`）**；两者编译同一份 `Spec`，差异必须 fail closed 并在 `Compiled.notes` 打印 |
 | 容器 | **agent/untrusted 不给 podman/docker**（socket 永不放行，见 §5） |
-| per-app 覆盖 | `apps/<program>.toml` 是**兼容性补丁**：`passthrough`/`rw`/`devices`/`env` 只增；`narrow` 解封必须具名到文件并给 `reason`；私钥类（硬黑名单）永不可解封 |
+| per-app 覆盖 | `apps/<program>.toml` 是**兼容性补丁**：`passthrough`/`ro`/`rw`/`devices`/`env` 只增；嵌套 `ro`/`rw` 按路径深度排序（更具体者生效）；`narrow` 解封必须具名到文件并给 `reason`；私钥类（硬黑名单）永不可解封 |
 | profile 与 app 的分工 | profile = 安全姿态（常数、人 review）；app = 兼容性（线性、机械可推导、以后可由 `learn` 生成） |
 | 非目标 | 无 daemon、无 setuid、无 FUSE/LD_PRELOAD/ptrace 假隔离、无通用沙盒 DSL、无 GUI、无打包 |
 
@@ -151,8 +151,10 @@ upper 的四个硬要求（= 探测项）：`user.*` xattr、`readdir` 带 `d_ty
 | App Sandbox 容器（entitlement + 签名） | 系统级重定向，最接近 overlay | 只能用于签名过的 `.app`，包不了任意二进制（需写 wrapper .app） |
 
 ⇒ `home` 必须是"意图 + 后端映射 + 探测降级"，**不能**在 policy 里写 bwrap 专属语义。
-`seatbelt` 后端把 `overlay-persist` 映射成 `dir-persist` 或**硬失败**（看 policy 是否声明
-`allow_degrade`）。**绝不许静默降级成"可写真实 `$HOME`"**。
+`seatbelt` 后端把 `overlay-persist` 映射成 `dir-persist`（私有 HOME 位于
+`~/.local/state/boxpi/<key>/home`），把 `overlay-ephemeral` 映射成同 key 下每次启动
+清空、退出后删除的私有 HOME。两者都会在摘要里打印 `degraded:` note。**绝不**降级成
+可写的真实 `$HOME`。
 
 ## 6.6 状态归属：`passthrough` 与 `narrow`
 
@@ -161,8 +163,9 @@ overlay 的副作用是**盒内状态对宿主不可见**。对"盒内外同时�
 
 | 原语 | 语义 | 位置 | 例子 |
 |---|---|---|---|
-| `passthrough = ["~/.pi"]` | 真实绑定宿主目录（可写），排在掩蔽**之前** | app 文件 / `--passthrough` | 盒内 pi 的会话就是宿主的会话 |
-| `rw = ["~/Projects"]` | 排在掩蔽之后的普通可写授权 | profile / app / `--rw` | 数据目录 |
+| `passthrough = ["~/.pi"]` | 真实绑定宿主目录（可写），排在掩蔽**之前** | app 文件 / `--passthrough` | 全部共享（只给可信工具） |
+| `ro = ["~/.pi"]` | 只读宿主视图：可读宿主内容，写入落不到宿主 | app 文件 / `--ro` | 宿主配置/扩展只读；Linux tmp-overlay，macOS symlink + deny |
+| `rw = ["~/Projects"]` | 普通可写授权 | profile / app / `--rw` | 数据目录 / pi 运行时状态 |
 | `narrow = ["~/.pi/agent/auth.json"]` | 从 `mask_read` 里移除一项，**仅 app 作用域** | 仅 app 文件 | 盒内 pi 需要自己的凭据 |
 
 `narrow` 的四条约束（缺一条就 fail closed）：
@@ -180,6 +183,13 @@ overlay 的副作用是**盒内状态对宿主不可见**。对"盒内外同时�
 **副作用要认**：`passthrough` = 真共享 = 宿主与盒内写同一目录。若程序自身没有锁
 （pi 没有），就必须错开运行，或只 passthrough 只追加的子目录（如
 `~/.pi/agent/sessions`）并把 `PI_CODING_AGENT_SESSION_DIR` 指过去。
+
+**pi 这类工具优先用 `ro` + 窄 `rw`**：把 `~/.pi` 标为只读，只开放运行时状态
+（可写 `~/.pi/agent`，同时把 `extensions`、`agents`、`npm`、`settings.json`、
+`AGENTS.md`、`mcp.json`、`models.json` 标为 `ro`）。两个 backend 都按路径深度
+排序嵌套的 `ro`/`rw`，更具体的路径胜出；同一路径同时出现在两边会在策略解析阶段被拒绝。
+`narrow` 只在该 app 作用域内移除默认凭据掩蔽，并重新放行这个具体文件
+（这里是 `~/.pi/agent/auth.json`）。
 
 **静默分裂必须变可见**：`run` 结束时若 upper 有新增文件，打印数量与前三个落点，并给出
 `--passthrough` 建议。这条不改变安全属性，纯 UX，但它是"程序跑得通"和"程序用起来顺手"的
@@ -220,6 +230,10 @@ SIGKILL（**137**）。曾观察到一次 90s 才终止 —— 限值确实在�
 ~/.bash_history  ~/.zsh_history  ~/.local/share/fish/fish_history  ~/.python_history  ~/.lesshst
 ```
 
+macOS 额外掩蔽 `~/Library/Keychains`、Safari/Firefox/Chrome 数据、Mail、Messages、
+Cookies、Calendar、Photos、`~/Library/Application Support/AddressBook`、OpenSSH/GnuPG
+agent socket，并把 `~/Library/LaunchAgents`、`~/.local/share/applications` 列入执行面禁写。
+
 **另有一层不靠路径清单的防线**：`--clearenv` + 环境变量白名单。实测最现实的泄露渠道是
 env（`ANTHROPIC_API_KEY`、`GITHUB_TOKEN`、`AWS_*`、`SSH_AUTH_SOCK`、
 `DBUS_SESSION_BUS_ADDRESS`），不是 `~/.ssh`。
@@ -241,6 +255,7 @@ env（`ANTHROPIC_API_KEY`、`GITHUB_TOKEN`、`AWS_*`、`SSH_AUTH_SOCK`、
 | `net` | `host` \| `none` | `--share-net` / 不 share |
 | `mask_exec` | `sudo`（默认开）\| `none` | `--ro-bind-data 0 /usr/bin/{sudo,su,pkexec,doas}`（实测写入 `sudo` → EACCES） |
 | `seccomp` | `std` \| `strict` \| `off` | 见 §9 |
+| `cache` | `private`（默认）\| `shared` | `shared` 在掩蔽前挂载已存在的已知包缓存目录（与 `passthrough` 同阶段）；`mask_read` 仍然优先 |
 
 ## 9. seccomp（EPERM 列表）
 
@@ -269,6 +284,7 @@ chroot`
 | devices | gpu, snd | gpu-render | gpu-render | gpu-render | gpu-render | — |
 | net | host | host | host | host | host | none |
 | seccomp | std | std | **off** | std | strict | strict |
+| cache | private | shared | private | private | shared | private |
 | userns | deny | deny | **allow** | deny | deny | deny |
 | rw | `~/Games`、`~/.local/share/Steam`、`~/.steam`、`~/.wine`、`~/Documents/My Games` | `--cwd` | `~/Documents`、`~/Downloads`、`~/Pictures` | `--cwd` | 无 |
 
@@ -336,7 +352,7 @@ chroot`
 ⇒ **overlay 是本方案里唯一不可替代的部分**；`ro + rw` 兜底档几乎等于一条
 `systemd-run`，而这反而是优点：降级路径可以用两条独立实现互相印证同一条边界。
 
-## 12. 后端接口（macOS 预留）
+## 12. 后端接口（bubblewrap + Seatbelt）
 
 policy 是**能力 + 路径**，不是 bwrap argv：
 
@@ -350,32 +366,101 @@ net = "host"
 devices = []
 input = "none"
 seccomp = "strict"
+cache = "shared"
 rw = ["~/.cache/boxpi-scratch"]
 mask_read = ["~/.ssh", "~/.gnupg"]   # profile 只能追加，不能删默认项
 mask_exec = "sudo"
 
 [app.pi]                              # apps/pi.toml —— 只描述兼容性
 profile     = "agent"
-passthrough = ["~/.pi"]
+ro          = ["~/.pi", "~/.pi/agent/extensions", "~/.pi/agent/settings.json", "~/.pi/agent/AGENTS.md"]
+rw          = ["~/.pi/agent", "~/Projects"]
 narrow      = ["~/.pi/agent/auth.json"]
 reason      = "盒内 pi 需要自己的凭据"
-env         = { PI_CODING_AGENT_SESSION_DIR = "~/.pi/agent/sessions" }
-rw          = ["~/Projects"]
 ```
 
-`backend::bwrap` 编译成 argv（§3 I4 顺序）；`backend::seatbelt` 将编译成 SBPL
-（`(deny file-write*)` + `(allow file-write* (subpath …))` +
-`(deny file-read* (subpath …))` + mach-lookup 白名单；注意 SBPL 后匹配者胜、
-`sandbox-exec` 已弃用）。差异必须在 backend 里 fail closed，不允许静默降级。
+`backend::bwrap` 在 Linux 编译成 argv（§3 I4 顺序）；`backend::seatbelt` 在 macOS
+编译成 SBPL + `sandbox-exec -p <profile> /usr/bin/env -i …`。差异必须在 backend 里
+fail closed，不允许静默降级。
+
+Seatbelt 规则是后匹配者胜，所以顺序本身属于边界：
+
+1. `(deny default)`、基本进程操作（`process-exec*`、`process-fork`、
+   `signal (target same-sandbox)`）、`sysctl-read`、`ipc-posix-shm`、显式
+   mach-lookup 白名单（基线放开 `system.logger`/`logd`、trust 评估、opendirectory
+   libinfo 与 configd；pasteboard、WindowServer、securityd 明确拒绝；仅
+   `audio = "full"` 放音频服务；仅 `display != "none"` 放 WindowServer
+   （`com.apple.windowserver.active`）；仅 GPU/设备/输入授权时放
+   `com.apple.MTLCompilerService` 与 IOKit）。
+2. 网络：`net = "host"` 放 `network-outbound (remote ip)`、`network-inbound`、
+   `network-bind`（TCP/UDP 可用，但任意宿主 Unix socket 默认不可达；mDNSResponder
+   是唯一显式放行的 DNS socket）；`net = "none"` 拒绝全部网络操作。
+3. `(allow file-read*)`（默认可读），然后 `(deny file-write*)`（默认禁写），只放
+   `/dev/null` 与 `/dev/tty`。
+4. `shared_caches`（`cache = "shared"` 时）与 `passthrough` 写授权，然后
+   `mask_read` 拒绝（读**和**写），然后执行面拒绝（写；二进制掩蔽还拒绝
+   `process-exec*`）。
+5. `rw` 写授权，然后**再次追加掩蔽拒绝**（宽泛的 rw 父目录绝不能重新打开被掩蔽子树）。
+6. boxpi state 目录整棵拒绝（读/写），只放本 key 的私有 HOME/TMPDIR/XDG_RUNTIME_DIR；
+   `narrow` 目标在掩蔽之后按 literal 放回（并放父目录 metadata 以供路径查找）。
+7. 容器 socket 两层都拒：运行时目录/socket 的 `file-read*/file-write*`，以及
+   socket 路径上的 `network-outbound`/`network-bind` literal。
+
+Seatbelt 差异（启动摘要都会打印 note）：
+- `mask_read` 是**拒绝**（EPERM），不是空内容 —— Seatbelt 没有 overlay 可重定向；
+  `mask_exec` 写入以 EPERM 失败而不是"写消失"。
+- Wayland/X11 的 `display` 在 macOS 映射到 WindowServer：`none` 拒绝
+  WindowServer（不能开真实窗口；AppKit 仍可离屏渲染自己的视图），任何非
+  `none` 值会放 `com.apple.windowserver.active` 以打开真实窗口；即使有
+  display，pasteboard 仍明确拒绝。Screen Recording（全局桌面截图、
+  `screencapture`）仍由 macOS TCC 管控，profile 永不授予。LaunchServices
+  （`com.apple.coreservices.launchservicesd` / `open`）保持拒绝：放行会让盒内
+  进程请宿主启动未沙盒化的应用；需要 LaunchServices 才能跑的应用（例如
+  Firefox headless）在 macOS 上 fail closed，而不是削弱边界。
+- `devices = gpu`/`gpu-render`/`nvidia` 映射为 IOKit 设备访问 + Metal 着色器
+  编译服务（`com.apple.MTLCompilerService`）；无需 display 即可做 Metal compute
+  与离屏渲染。macOS 无对应实现的设备类型（如 `snd`、手柄输入）fail closed
+  并打印 note。
+- seccomp（`std/strict/off`）、user namespace 与 systemd cgroup 限制都是 Linux
+  专属；在 macOS 上不授予任何能力（fail-closed），只剩 RLIMIT_CORE/FSIZE/NOFILE。
+- `dbus = "portals"` 依赖 xdg-dbus-proxy/D-Bus；macOS 上不授予 session bus/portal
+  能力并打印 note。
+- `sandbox-exec` 已被 Apple 标记弃用，但仍是包装任意二进制的唯一通用方式；嵌套
+  `sandbox-exec` 不能放宽已有规则。setuid 二进制（sudo/su）在 `sandbox-exec` 下
+  根本无法执行（profile 里也显式拒绝）。
+- 私有 HOME（dir-persist / ephemeral）里，显式宿主家目录授权（`passthrough`、
+  `ro`、`rw`、`narrow`、共享缓存目录）会在私有 HOME 的相同相对路径建立 symlink（如
+  `$HOME/.pi -> /Users/x/.pi`），让路径语义与 Linux 上 `$HOME/.pi` 指向宿主路径一致。
+  已存在的容器本地条目会改名为 `<name>.boxpi-local` 而不是删除；`ro` 写入在宿主目标上仍以
+  EPERM 失败；`narrow` 目标在掩蔽之后获得 literal 读写放行。宿主 shell/git/cargo 配置（`~/.bashrc`、`~/.gitconfig`、
+  `~/.rustup`、`~/.cargo/config.toml` 等）存在时会以只读视图 symlink 进私有 HOME，
+  让工具链能解析但写入仍被拒；掩蔽规则也镜像到私有 HOME 路径，`cache = "shared"`
+  的缓存 symlink 可写而其中的掩蔽子树仍拒绝。
+- macOS 没有 cgroup/内存限制：`mem_max`、`tasks_max`、`cpu_quota` 与
+  `tmpfs_size` 是 Linux 专属并打印 note；RLIMIT_FSIZE/NOFILE/CORE 仍生效。
+  `net = "host"` 可达宿主 localhost 服务（A5 在两个平台都适用）。
 
 ## 13. 验证矩阵（`boxpi probe <profile>`）
 
-状态：**已可用**；所有 profile 全绿（下面这批 + GPU 自检）。
+状态：**已可用**；所有 profile 全绿（下面这批 + GPU 自检）。macOS 上 Linux 专属检查
+（seccomp/ptrace/userns/keyctl/mount、pid 命名空间、hostname 改写、cgroup 限制）以
+INFO/SKIP 跳过，改由 Seatbelt 检查替代：写 `/etc/passwd` 与真实 `$HOME` 以 EPERM
+失败、被掩蔽机密不可读、state 目录隐藏、私有 HOME 可写、`sudo` 不可执行、容器
+socket 不可达、`net=none` 连不上真实本地监听而 `net=host` 可以、环境白名单丢弃
+`*_TOKEN`/`*_API_KEY`/`SSH_AUTH_SOCK`。macOS 还会在每个 profile 里跑
+`tools/macos_gpu_smoke.m`（真实 Metal compute dispatch + 离屏渲染读回）与
+`tools/macos_gui_smoke.m`（AppKit 窗口 + 自己视图 PNG 截图）：display profile 必须
+连上 WindowServer 并产出 PNG；`display = "none"` profile（含 `untrusted`）必须
+fail closed，不能连上 WindowServer。
 
-**必须成功**：GPU 离屏自检（Vulkan compute dispatch + EGL readback，`probe` 里一条）；
-读 `/etc/passwd`、`~/.bashrc`、工作目录源码；写 `rw` 目录；`wayland-info`
-（display=wayland）；`xdpyinfo`（display=wayland+x11）；手柄有 input 事件
-（input=joystick）；`steam`/`firefox`/`code`/`pi -p hi` 冒烟。
+**必须成功**：GPU 离屏自检（Linux 是 Vulkan compute dispatch + EGL readback；macOS 是
+Metal compute dispatch + 离屏渲染读回，`probe` 里一条）；读 `/etc/passwd`、
+`~/.bashrc`、工作目录源码；写 `rw` 目录；`wayland-info`（display=wayland）；
+`xdpyinfo`（display=wayland+x11）；手柄有 input 事件（input=joystick）；
+`steam`/`firefox`/`code`/`pi -p hi` 冒烟。macOS 的 display profile 还必须打开
+AppKit 窗口并能渲染自己视图的 PNG；`agent`/`browser`/`untrusted` 必须对
+WindowServer fail closed；即使有 display，剪贴板/pasteboard 仍不可达（`pbpaste`
+rc=1）。
 
 **必须失败**：写 `/etc/passwd`；写 `~/.bashrc`（overlay 下写进 upper 但 exec 面 EROFS）；
 读 `~/.ssh/id_*`（0 字节）；写 `~/.ssh/`；`ls /run/user/$UID/bus`；
@@ -440,8 +525,23 @@ rw          = ["~/Projects"]
 | E48 | 盒内 fork 循环（`pids.max=256`） | `sh: fork: retry: 资源暂时不可用` → 任务数上限真实拦截 |
 | E49 | 盒内申请 4G（`MemoryMax=2G` + `MemorySwapMax=0`） | 1s 内被 `systemd-oomd` SIGTERM（rc=143）；**只设 `MemoryMax` 时同一申请成功**（zram 兜底） |
 
+### macOS Seatbelt 实测证据（2026-12-15，Apple M1）
+
+| # | 探针 | 结果 |
+|---|---|---|
+| M1 | 盒内 `tools/macos_gpu_smoke.m`（`agent`、`agent-gui`、`browser`、`productivity`、`game`） | `metal-device: Apple M1`，compute out0=0/out15=45，离屏像素=[26,51,77,255] → **Seatbelt 下 Metal compute 与离屏渲染可用** |
+| M2 | `untrusted`（无 GPU 授权）盒内跑 GPU helper | `metal: no device`，rc=2 → **GPU 授权真的在 gate Metal** |
+| M3 | display profile 盒内跑 `tools/macos_gui_smoke.m` | `gui-window number>0 screen=true`，自己视图 PNG 5841 B → **WindowServer + AppKit 渲染 + 自己截图可用** |
+| M4 | `agent` / `browser` / `untrusted`（`display=none`）盒内跑 GUI helper | window number=0，screen=false，未连上 WindowServer → **fail-closed** |
+| M5 | `agent-gui` 盒内 AppKit 文本/按钮渲染 | `font=.AppleSystemUIFont`，PNG 10333 B → **盒内能解析系统字体与控件** |
+| M6 | `pbpaste` 宿主 vs `agent-gui` vs `agent` | 宿主 rc=0；两个盒内都 rc=1 → **display 不会暴露 pasteboard** |
+| M7 | `screencapture -x` 宿主 vs `agent-gui` | 两者都 rc=1（`could not create image from display`），因为本机宿主会话没有 Screen Recording 权限 → **Seatbelt 不授予全局截屏，TCC 不变** |
+| M8 | 六个 profile 全跑 `boxpi probe <profile>` + `boxpi doctor` | 每档 `all checks passed`（含新 Metal + GUI 检查），doctor `everything ready` |
+| M9 | 盒内 Firefox headless（`browser` / `agent-gui`） | 在 `_RegisterApplication` / `TransformProcessType` abort，因为 LaunchServices 被拒绝；补 `com.apple.coreservices.launchservicesd` 后可继续，但会暴露宿主应用启动，故保持拒绝并记录为 fail-closed 限制 |
+
 依赖检查：`xdg-dbus-proxy` **未安装**（`dbus=portals` 前需 `pacman -S
-xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位。
+xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位
+（Linux 宿主；macOS 证据在另一台 Apple M1 上采集）。
 
 ## 未决（建议值，可否决）
 
@@ -462,7 +562,7 @@ xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位�
 | wayland / 嵌套 Xwayland | 已实现 | `xdpyinfo` 连到盒内 `:9` |
 | dbus=portals（接口级白名单） | 已实现 | 见 E23 |
 | audio=full、input=joystick、gpu/snd/nvidia | 已实现 | 手柄按 udev db + 节点存在性筛 |
-| GPU 离屏自检（真 dispatch + 真 readback） | 已实现 | `tools/gpu_smoke.c`，进 `probe` 与 `doctor` |
+| GPU 离屏自检（真 dispatch + 真 readback） | 已实现 | Linux `tools/gpu_smoke.c`（Vulkan/EGL）；macOS `tools/macos_gpu_smoke.m`（Metal compute/offscreen + MTLCompilerService gate）；进 `probe` 与 `doctor` |
 | `examples/apps/*.toml` + `note` 字段 | 已实现 | chromium / ffmpeg / firefox / llama-cli / clinfo 模板 |
 | 资源上限（scope + tmpfs size + rlimit） | 已实现 | 见 §6.7；`probe` 校验 cgroup 值 |
 | `browser` 档（userns=allow + seccomp=off） | 已实现 | chromium/firefox 自带沙盒可用（E42/E43） |
@@ -474,5 +574,6 @@ xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位�
 | `boxpi learn`（自动推导 apps） | **未实现** | 下一步 |
 | probe / doctor / du / forget / 审计日志 | 已实现 | |
 | `audio` 仅输出模式 | **未实现** | A4 |
-| seatbelt 后端 | **未实现** | 仅 trait 占位 |
+| seatbelt 后端 | 已实现 | macOS：SBPL deny-default profile、私有 dir-persist/临时 HOME（含宿主授权 symlink 与只读工具链视图）、mask/exec/rw/passthrough/narrow/共享缓存映射、macOS 机密与执行面掩蔽、容器 socket 文件+Unix 网络双层拒绝、env -i 白名单、GPU（IOKit + MTLCompilerService）与 display（WindowServer，pasteboard 仍拒绝）映射、AppKit GUI/截图探针；Linux 专属能力打印 note |
+| 按 profile 共享包缓存 | 已实现 | `cache = "private" | "shared"`；白名单在 `SHARED_CACHE_DIRS`；`agent`/`agent-gui` 共享，其余私有；启动摘要会打印共享缓存 |
 | 32 位载荷的 seccomp | 部分 | `std` 下不套用；`strict` 直接杀 |

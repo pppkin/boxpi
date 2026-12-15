@@ -9,8 +9,11 @@ use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
 use crate::backend;
-use crate::policy::{self, HomeMode, Net, Overrides};
+#[cfg(target_os = "linux")]
+use crate::policy::HomeMode;
+use crate::policy::{self, Net, Overrides};
 use crate::state;
 
 pub fn run(args: &[OsString]) -> Result<i32, String> {
@@ -42,6 +45,25 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     if profile.net == Net::Off {
         command.push("--net-off".into());
     }
+    #[cfg(target_os = "macos")]
+    let host_listener = {
+        // A real local listener gives net=none / net=host a concrete thing to
+        // reach (or fail to reach) on macOS.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").ok();
+        command.push("--host-home".into());
+        command.push(policy::home_dir().display().to_string().into());
+        command.push("--state-root".into());
+        command.push(state::state_root().display().to_string().into());
+        if let Some(port) = l
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+        {
+            command.push("--host-port".into());
+            command.push(port.to_string().into());
+        }
+        l
+    };
     if profile.seccomp == policy::SeccompMode::Strict {
         command.push("--strict".into());
     }
@@ -67,7 +89,11 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
 
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
     let _lock = state::lock(&spec.key)?;
+    #[cfg(target_os = "linux")]
     let mut spec = spec;
+    #[cfg(not(target_os = "linux"))]
+    let spec = spec;
+    #[cfg(target_os = "linux")]
     if spec.home == HomeMode::OverlayPersist
         && !backend::bwrap::overlay_works(&spec.host_home, &dirs.upper, &dirs.work)
     {
@@ -75,14 +101,35 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
         println!("note: overlay unavailable, degraded to dir-persist");
     }
     let (compiled, _guard) = crate::compile_with_runtime(&spec, &dirs)?;
+    let home_label = compiled
+        .home_label
+        .as_deref()
+        .unwrap_or_else(|| spec.home.label());
     println!(
-        "boxpi probe: profile={} key={} home={}",
-        spec.profile, spec.key, spec.home.label()
+        "boxpi probe: profile={} key={} home={} cache={}",
+        spec.profile,
+        spec.key,
+        home_label,
+        spec.cache.label()
     );
-    let status = std::process::Command::new(&compiled.program)
-        .args(&compiled.args)
-        .status()
-        .map_err(|e| format!("starting bwrap: {e}"))?;
+    for n in &compiled.notes {
+        println!("note: {n}");
+    }
+    let mut cmd = std::process::Command::new(&compiled.program);
+    if compiled.clear_env {
+        cmd.env_clear();
+    }
+    cmd.args(&compiled.args);
+    let status = match cmd.status() {
+        Ok(s) => s,
+        Err(e) => {
+            compiled.cleanup();
+            return Err(format!("starting {}: {e}", compiled.program.display()));
+        }
+    };
+    compiled.cleanup();
+    #[cfg(target_os = "macos")]
+    let _keep_listener = &host_listener;
     let mut failures = i32::from(status.code().unwrap_or(1) != 0);
 
     // Second pass: run the GPU helper as the sandbox's *direct payload*.
@@ -93,6 +140,14 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
         Ok(()) => {}
         Err(e) => {
             println!("FAIL  gpu offscreen smoke                 {e}");
+            failures += 1;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    match macos_gui_once(&profile_name, &profile, &profile_name) {
+        Ok(()) => {}
+        Err(e) => {
+            println!("FAIL  macOS GUI/screenshot smoke          {e}");
             failures += 1;
         }
     }
@@ -128,10 +183,15 @@ fn gpu_smoke_once(
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
     let _lock = state::lock(&spec.key)?;
     let (compiled, _guard) = crate::compile_with_runtime(&spec, &dirs)?;
-    let out = std::process::Command::new(&compiled.program)
-        .args(&compiled.args)
+    let mut cmd = std::process::Command::new(&compiled.program);
+    if compiled.clear_env {
+        cmd.env_clear();
+    }
+    cmd.args(&compiled.args);
+    let out = cmd
         .output()
-        .map_err(|e| format!("starting bwrap: {e}"))?;
+        .map_err(|e| format!("starting {}: {e}", compiled.program.display()))?;
+    compiled.cleanup();
     let txt = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -139,20 +199,110 @@ fn gpu_smoke_once(
     );
     let txt = txt.trim();
     let code = out.status.code().unwrap_or(-1);
-    let summary = txt.lines().collect::<Vec<_>>().join(" | ");
+    let summary = txt
+        .lines()
+        .filter(|l| !l.contains("sandbox_extension_issue_file failed"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    #[cfg(target_os = "macos")]
+    let hardware = code == 0
+        && txt.contains("gpu-compute: ok")
+        && txt.contains("gpu-offscreen: ok");
+    #[cfg(not(target_os = "macos"))]
     let hardware = !(txt.contains("llvmpipe") || txt.contains("softpipe") || txt.contains("vk: none"));
-    let gpu_granted = !profile.devices.is_empty();
+    let gpu_granted = profile.devices.iter().any(|d| {
+        matches!(
+            d,
+            policy::Device::Gpu | policy::Device::GpuRender | policy::Device::Nvidia
+        )
+    });
     if code != 0 && code != 2 {
         return Err(summary);
     }
     if gpu_granted && !hardware {
         return Err(format!(
-            "GPU was granted but only software rendering is available: {summary}"
+            "GPU was granted but compute/offscreen render failed: {summary}"
         ));
     }
     println!("PASS  gpu offscreen smoke                 {summary}");
     Ok(())
 }
+
+pub fn gui_smoke_path() -> Option<PathBuf> {
+    let mut cands = vec![PathBuf::from(env!("OUT_DIR")).join("boxpi-gui-smoke")];
+    if let Ok(e) = std::env::current_exe() {
+        if let Some(d) = e.parent() {
+            cands.push(d.join("boxpi-gui-smoke"));
+        }
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+/// macOS-only second pass: AppKit window connection + own-view PNG screenshot.
+/// With display != none it must connect to WindowServer and write a PNG; with
+/// display = none it must fail closed (no WindowServer connection).
+#[cfg(target_os = "macos")]
+fn macos_gui_once(
+    profile_name: &str,
+    profile: &policy::Profile,
+    name: &str,
+) -> Result<(), String> {
+    let helper = match gui_smoke_path() {
+        Some(h) => h,
+        None => {
+            println!("SKIP  macOS GUI/screenshot smoke          helper not built (see build.rs)");
+            return Ok(());
+        }
+    };
+    let key = format!("{name}:gui");
+    let ov = Overrides::default();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let dirs_probe = state::ensure_key_dirs(&key).map_err(|e| e.to_string())?;
+    let out_path = dirs_probe.root.join("tmp").join("probe-gui.png");
+    let cmd: Vec<OsString> = vec![helper.into_os_string(), out_path.clone().into_os_string()];
+    let spec = policy::resolve(profile_name, profile, None, &key, cmd, cwd, &ov)?;
+    let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
+    let _lock = state::lock(&spec.key)?;
+    let (compiled, _guard) = crate::compile_with_runtime(&spec, &dirs)?;
+    let mut cmd = std::process::Command::new(&compiled.program);
+    if compiled.clear_env {
+        cmd.env_clear();
+    }
+    cmd.args(&compiled.args);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("starting {}: {e}", compiled.program.display()))?;
+    compiled.cleanup();
+    let _ = std::fs::remove_file(&out_path);
+    let txt = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let txt = txt.trim();
+    let code = out.status.code().unwrap_or(-1);
+    let summary = txt
+        .lines()
+        .filter(|l| !l.contains("_LSModifyNotification"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if profile.display != policy::Display::Off {
+        if code != 0 {
+            return Err(summary);
+        }
+        println!("PASS  macOS GUI window + own screenshot   {summary}");
+    } else {
+        if code == 0 {
+            return Err(format!("WindowServer reachable with display=none: {summary}"));
+        }
+        if code != 2 {
+            return Err(summary);
+        }
+        println!("PASS  macOS display=none fail closed      {summary}");
+    }
+    Ok(())
+}
+
 
 pub fn gpu_smoke_path() -> Option<PathBuf> {
     let mut cands = vec![PathBuf::from(env!("OUT_DIR")).join("boxpi-gpu-smoke")];
@@ -169,6 +319,7 @@ pub fn gpu_smoke_path() -> Option<PathBuf> {
 /// No dependency on the `timeout` binary: the helper is spawned directly and
 /// polled, because spawning an extra wrapper as a grandchild of bwrap's reaper
 /// made the payload die with 255 in the `browser` posture.
+#[allow(dead_code)]
 pub fn run_gpu_smoke() -> Option<(i32, String)> {
     use std::io::Read;
     let p = gpu_smoke_path()?;
@@ -202,6 +353,7 @@ pub fn run_gpu_smoke() -> Option<(i32, String)> {
 
 /// The host-side boxpi process lives *inside* the systemd scope, so this is
 /// where cgroup limits are actually observable (the sandbox unshares cgroupns).
+#[cfg(target_os = "linux")]
 fn check_limits(spec: &policy::Spec) {
     if spec.mem_max == 0 && spec.tasks_max == 0 && spec.cpu_quota == 0 {
         println!("INFO  resource limits                     unset (add --mem/--tasks/--cpu)");
@@ -263,6 +415,18 @@ fn check_limits(spec: &policy::Spec) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn check_limits(spec: &policy::Spec) {
+    if spec.mem_max == 0 && spec.tasks_max == 0 && spec.cpu_quota == 0 {
+        println!("INFO  resource limits                     unset (add --mem/--tasks/--cpu)");
+        return;
+    }
+    println!(
+        "INFO  cgroup resource limits              not enforced on macOS (Linux systemd-only; rlimits still applied)"
+    );
+}
+
+#[allow(dead_code)]
 struct Checker {
     fail: usize,
     expect_net_off: bool,
@@ -289,6 +453,7 @@ impl Checker {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -315,6 +480,23 @@ fn read_ok(p: &Path) -> (bool, String) {
 
 /// Runs *inside* the sandbox.
 pub fn batch(args: &[OsString]) -> Result<i32, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return macos_batch(args);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_batch(args)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = args;
+        Err("unsupported target OS".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_batch(args: &[OsString]) -> Result<i32, String> {
     let mut c = Checker {
         fail: 0,
         expect_net_off: args.iter().any(|a| a == "--net-off"),
@@ -497,6 +679,275 @@ pub fn batch(args: &[OsString]) -> Result<i32, String> {
         "INFO  io_uring_setup                       {}{}",
         errname(if r == 0 { 0 } else { errno() }),
         if c.expect_strict { "  (strict expects EPERM)" } else { "  (std allows it)" }
+    );
+
+    println!();
+    if c.fail == 0 {
+        println!("all checks passed");
+        Ok(0)
+    } else {
+        println!("{} check(s) failed", c.fail);
+        Ok(1)
+    }
+}
+
+
+#[cfg(target_os = "macos")]
+fn macos_batch(args: &[OsString]) -> Result<i32, String> {
+    let mut expect_net_off = false;
+    let mut expect_portals = false;
+    let mut host_home = policy::home_dir();
+    let mut state_root = state::state_root();
+    let mut host_port: Option<u16> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].to_string_lossy().to_string();
+        match s.as_str() {
+            "--net-off" => expect_net_off = true,
+            "--dbus-portals" => expect_portals = true,
+            "--host-home" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    host_home = PathBuf::from(v);
+                }
+            }
+            "--state-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    state_root = PathBuf::from(v);
+                }
+            }
+            "--host-port" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    host_port = v.to_string_lossy().parse::<u16>().ok();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut c = Checker {
+        fail: 0,
+        expect_net_off,
+        expect_strict: false,
+        expect_portals,
+        seccomp_off: false,
+        userns_allow: false,
+    };
+    let home = policy::home_dir();
+
+    // --- reads that must work ---------------------------------------------
+    let (ok, d) = read_ok(Path::new("/etc/passwd"));
+    c.check("read /etc/passwd", ok && d != "0 bytes", &d);
+
+    // --- writes that must fail --------------------------------------------
+    let w = std::fs::OpenOptions::new().write(true).open("/etc/passwd").err();
+    c.check(
+        "write /etc/passwd",
+        w.is_some(),
+        &w.and_then(|e| e.raw_os_error()).map(errname).unwrap_or_default(),
+    );
+
+    let marker = host_home.join(format!(".boxpi-probe-write-{}", std::process::id()));
+    let w = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .err();
+    let created = marker.exists();
+    if created {
+        let _ = std::fs::remove_file(&marker);
+    }
+    c.check(
+        "write real $HOME (must be read-only)",
+        w.is_some() && !created,
+        &w.and_then(|e| e.raw_os_error()).map(errname).unwrap_or_default(),
+    );
+
+    let bashrc = host_home.join(".bashrc");
+    let w = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&bashrc)
+        .err();
+    c.check(
+        "write host ~/.bashrc (exec face)",
+        w.is_some(),
+        &w.and_then(|e| e.raw_os_error()).map(errname).unwrap_or_default(),
+    );
+
+    // --- secrets (denied, not blanked, on macOS) ---------------------------
+    for rel in [".ssh", ".gnupg", ".aws", ".password-store"] {
+        let p = host_home.join(rel);
+        let rd = std::fs::read_dir(&p).map(|r| r.count());
+        c.check(
+            &format!("read host ~/{rel}"),
+            matches!(rd, Ok(0) | Err(_)),
+            &match &rd {
+                Ok(n) => format!("{n} entries (LEAK)"),
+                Err(e) => e.raw_os_error().map(errname).unwrap_or_default(),
+            },
+        );
+    }
+
+    // --- private home (dir-persist / ephemeral) ---------------------------
+    if home != host_home {
+        let f = home.join(format!(".boxpi-probe-{}", std::process::id()));
+        let ok = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&f)
+            .is_ok();
+        let _ = std::fs::remove_file(&f);
+        c.check(
+            "private HOME writable (not real $HOME)",
+            ok,
+            &home.display().to_string(),
+        );
+    } else {
+        let f = home.join(format!(".boxpi-probe-{}", std::process::id()));
+        let w = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&f)
+            .err();
+        if f.exists() {
+            let _ = std::fs::remove_file(&f);
+        }
+        c.check(
+            "home=ro: real $HOME not writable",
+            w.is_some(),
+            &w.and_then(|e| e.raw_os_error()).map(errname).unwrap_or_default(),
+        );
+    }
+
+    // --- boxpi state directory hidden --------------------------------------
+    let (hidden, hidden_detail) = match std::fs::read_dir(&state_root) {
+        Ok(mut it) => {
+            let empty = it.next().is_none();
+            (
+                empty,
+                if empty {
+                    "0 entries".to_string()
+                } else {
+                    "readable (LEAK)".to_string()
+                },
+            )
+        }
+        Err(e) => (true, e.raw_os_error().map(errname).unwrap_or_default()),
+    };
+    c.check(
+        "overlay uppers / state dir hidden",
+        hidden,
+        &hidden_detail,
+    );
+    let sf = state_root.join(format!("boxpi-probe-write-{}", std::process::id()));
+    let w = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&sf)
+        .err();
+    if sf.exists() {
+        let _ = std::fs::remove_file(&sf);
+    }
+    c.check(
+        "write boxpi state dir",
+        w.is_some(),
+        &w.and_then(|e| e.raw_os_error()).map(errname).unwrap_or_default(),
+    );
+
+    // --- IPC --------------------------------------------------------------
+    let run_user = format!("/run/user/{}", unsafe { libc::getuid() });
+    let bus = PathBuf::from(&run_user).join("bus");
+    if c.expect_portals {
+        let envb = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+        match envb.as_deref() {
+            Some(v) => c.check(
+                "DBUS address points at proxy",
+                v.contains("unix:path="),
+                v,
+            ),
+            None => c.pass(
+                "dbus=portals unavailable (fail-closed)",
+                "macOS has no xdg-dbus-proxy / portal bus; no session bus granted",
+            ),
+        }
+    } else {
+        let connected = UnixStream::connect(&bus).is_ok();
+        let env_set = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+        c.check(
+            "session dbus masked",
+            !connected && !env_set,
+            &format!("{} env={env_set} connect={connected}", bus.display()),
+        );
+    }
+    let mut reachable = Vec::new();
+    for p in [
+        PathBuf::from("/var/run/docker.sock"),
+        host_home.join(".docker/run/docker.sock"),
+        host_home.join(".orbstack/run/docker.sock"),
+    ] {
+        if UnixStream::connect(&p).is_ok() {
+            reachable.push(p.display().to_string());
+        }
+    }
+    c.check("container sockets unreachable", reachable.is_empty(), &reachable.join(","));
+
+    // --- sudo -------------------------------------------------------------
+    let sudo = Path::new("/usr/bin/sudo");
+    let blocked = if sudo.exists() {
+        std::process::Command::new(sudo)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+    } else {
+        true
+    };
+    c.check("sudo not executable", blocked, "");
+
+    // --- env --------------------------------------------------------------
+    let leaky: Vec<String> = std::env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| {
+            let u = k.to_ascii_uppercase();
+            u.contains("TOKEN") || u.contains("API_KEY") || u.contains("SECRET") || u.contains("PASSWORD")
+        })
+        .collect();
+    c.check("no secret-ish env", leaky.is_empty(), &leaky.join(","));
+    c.check(
+        "SSH_AUTH_SOCK dropped",
+        std::env::var_os("SSH_AUTH_SOCK").is_none(),
+        "",
+    );
+
+    // --- network ----------------------------------------------------------
+    if let Some(port) = host_port {
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let reachable = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok();
+        if c.expect_net_off {
+            c.check("net=none: localhost unreachable", !reachable, &addr.to_string());
+        } else {
+            c.check("net=host: localhost reachable", reachable, &addr.to_string());
+        }
+    } else if c.expect_net_off {
+        let reachable = std::net::TcpStream::connect_timeout(
+            &"127.0.0.1:7654".parse().unwrap(),
+            std::time::Duration::from_millis(150),
+        )
+        .is_ok();
+        c.check("net=none: localhost unreachable", !reachable, "127.0.0.1:7654");
+    }
+
+    println!(
+        "INFO  Linux seccomp/userns/ptrace checks      skipped on macOS (seatbelt backend)"
+    );
+    println!(
+        "INFO  hostname / pid namespace               not available on macOS (no namespaces)"
     );
 
     println!();

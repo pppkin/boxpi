@@ -8,11 +8,13 @@ mod envs;
 mod policy;
 mod portals;
 mod probe;
+#[cfg(target_os = "linux")]
 mod seccomp;
 mod state;
 
-use backend::Backend;
-use policy::{Dbus, HomeMode, Net, Overrides, Spec};
+#[cfg(target_os = "linux")]
+use policy::Dbus;
+use policy::{HomeMode, Net, Overrides, Spec};
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -48,7 +50,7 @@ fn dispatch(args: &[OsString]) -> Result<i32, String> {
 fn usage() {
     println!(
         "\
-boxpi — policy compiler + launcher for bubblewrap sandboxes
+boxpi — policy compiler + launcher for bubblewrap (Linux) / seatbelt (macOS) sandboxes
 
 usage:
   boxpi run <profile> [options] -- <command...>  run inside the sandbox
@@ -72,8 +74,9 @@ run options:
   --device NAME    gpu | gpu-render | snd | nvidia (repeatable)
   --rw PATH        extra writable path (repeatable; cannot unmask a masked path)
   --passthrough P  bind a host directory for real (shared state; mounted before masks)
+  --ro PATH        read-only host view (writes don't reach the host; repeatable)
   --rw-cwd         add the current working directory to rw
-  --dry-run        print the summary and the bwrap argv only
+  --dry-run        print the summary and the backend argv only
   --no-log         do not write the audit log
   --quiet          do not print the summary
 
@@ -146,6 +149,15 @@ fn parse_run(args: &[OsString]) -> Result<RunArgs, String> {
                 ov.passthrough.push(
                     args.get(i)
                         .ok_or("--passthrough requires an argument")?
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            "--ro" => {
+                i += 1;
+                ov.ro.push(
+                    args.get(i)
+                        .ok_or("--ro requires an argument")?
                         .to_string_lossy()
                         .to_string(),
                 );
@@ -282,16 +294,21 @@ fn default_key(profile: &str, command: &[OsString]) -> String {
 }
 
 fn print_summary(spec: &Spec, compiled: &backend::Compiled, degraded: Option<&str>) {
+    let home_label = compiled
+        .home_label
+        .as_deref()
+        .unwrap_or_else(|| spec.home.label());
     eprintln!(
-        "boxpi: profile={} key={} home={} display={} dbus={:?} audio={:?} net={:?} seccomp={:?}",
+        "boxpi: profile={} key={} home={} display={} dbus={:?} audio={:?} net={:?} seccomp={:?} cache={}",
         spec.profile,
         spec.key,
-        spec.home.label(),
+        home_label,
         spec.display.label(),
         spec.dbus,
         spec.audio,
         spec.net,
-        spec.seccomp
+        spec.seccomp,
+        spec.cache.label()
     );
     eprintln!(
         "boxpi: mask_read={} (dir {} / file {})  mask_exec={}  rw={}  argv={} args",
@@ -318,12 +335,19 @@ fn print_summary(spec: &Spec, compiled: &backend::Compiled, degraded: Option<&st
     if let Some(d) = degraded {
         eprintln!("boxpi: degraded: {d}");
     }
+    for n in &compiled.notes {
+        if degraded.map(|d| n.contains(d)).unwrap_or(false) {
+            continue;
+        }
+        eprintln!("boxpi: {n}");
+    }
 }
 
 /// Re-exec ourselves inside a transient systemd user scope carrying the cgroup
 /// limits. Doing it *outside* bwrap means the seccomp fd and the overlay mounts
 /// are all created inside the scope, and one `systemctl --user` call can audit
 /// or kill the whole run.
+#[cfg(target_os = "linux")]
 fn enter_scope(spec: &Spec) -> Option<String> {
     if spec.mem_max == 0 && spec.tasks_max == 0 && spec.cpu_quota == 0 {
         return None;
@@ -356,20 +380,33 @@ fn enter_scope(spec: &Spec) -> Option<String> {
     ))
 }
 
+/// macOS has no systemd user scopes; the seatbelt backend reports the missing
+/// cgroup limits as a launch note (never silently).
+#[cfg(not(target_os = "linux"))]
+fn enter_scope(_spec: &Spec) -> Option<String> {
+    None
+}
+
 /// Start whatever only exists at launch time (dbus proxy), then compile.
 /// The returned guard must stay alive for the lifetime of the sandbox.
 pub fn compile_with_runtime(
     spec: &Spec,
     dirs: &state::KeyDirs,
 ) -> Result<(backend::Compiled, Option<portals::Portals>), String> {
+    #[allow(unused_mut)]
     let mut guard = None;
+    #[allow(unused_mut)]
     let mut rt = backend::Runtime::default();
+    // macOS has no xdg-dbus-proxy / portal bus: fail closed (no bus capability)
+    // and let the seatbelt backend print the note instead of aborting a profile
+    // that merely *asks* for portals.
+    #[cfg(not(target_os = "macos"))]
     if spec.dbus == Dbus::Portals {
         let p = portals::start(spec)?;
         rt.dbus_socket = Some(p.socket.clone());
         guard = Some(p);
     }
-    let compiled = backend::bwrap::BwrapBackend.compile(spec, dirs, &rt)?;
+    let compiled = backend::current().compile(spec, dirs, &rt)?;
     Ok((compiled, guard))
 }
 
@@ -408,6 +445,7 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
         }
     }
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+    #[allow(unused_mut)]
     let mut spec = policy::resolve(
         &ra.profile,
         &profile,
@@ -426,13 +464,19 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
     }
 
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| format!("state dir: {e}"))?;
-    let _lock = if spec.home.is_persistent() {
+    // macOS maps overlay-ephemeral to a per-key scratch HOME/TMPDIR, so it must
+    // be serialised like a persistent key (a concurrent run would wipe it).
+    let needs_lock = spec.home.is_persistent()
+        || (cfg!(target_os = "macos") && spec.home == HomeMode::OverlayEphemeral);
+    let _lock = if needs_lock {
         Some(state::lock(&spec.key)?)
     } else {
         None
     };
 
+    #[allow(unused_mut)]
     let mut degraded: Option<String> = None;
+    #[cfg(target_os = "linux")]
     if spec.home == HomeMode::OverlayPersist
         && !backend::bwrap::overlay_works(&spec.host_home, &dirs.upper, &dirs.work)
     {
@@ -446,6 +490,10 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
         0
     };
     let (compiled, _portals_guard) = compile_with_runtime(&spec, &dirs)?;
+    let effective_home = compiled
+        .home_label
+        .clone()
+        .unwrap_or_else(|| spec.home.label().to_string());
     if !ra.quiet {
         print_summary(&spec, &compiled, degraded.as_deref());
     }
@@ -453,11 +501,15 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
         for line in compiled.argv_strings() {
             println!("{}", shell_quote(&line));
         }
+        compiled.cleanup();
         return Ok(0);
     }
 
     // fds were parked (fixed number, CLOEXEC cleared) during compile
     let mut child = std::process::Command::new(&compiled.program);
+    if compiled.clear_env {
+        child.env_clear();
+    }
     child.args(&compiled.args);
     let (fsize, nofile) = (spec.fsize, spec.nofile);
     unsafe {
@@ -475,13 +527,18 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
             Ok(())
         });
     }
-    let status = child
-        .status()
-        .map_err(|e| format!("starting {}: {e}", compiled.program.display()))?;
+    let status = match child.status() {
+        Ok(s) => s,
+        Err(e) => {
+            compiled.cleanup();
+            return Err(format!("starting {}: {e}", compiled.program.display()));
+        }
+    };
     let code = status.code().unwrap_or(1);
+    compiled.cleanup();
 
     // Turn "your state silently went into the upper" into a visible hint.
-    if spec.home == HomeMode::OverlayPersist {
+    if effective_home == "overlay-persist" {
         let after = state::upper_files(&dirs.upper);
         let delta = after.saturating_sub(upper_before);
         if delta > 0 && !ra.quiet {
@@ -514,12 +571,19 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
                 .unwrap_or(0),
             profile: &spec.profile,
             key: &spec.key,
-            home: spec.home.label(),
+            home: &effective_home,
             display: spec.display.label(),
             dbus: &format!("{:?}", spec.dbus),
             net: &format!("{:?}", spec.net),
             seccomp: &format!("{:?}", spec.seccomp),
-            degraded: degraded.as_deref(),
+            cache: spec.cache.label(),
+            degraded: degraded.as_deref().or_else(|| {
+                compiled
+                    .notes
+                    .iter()
+                    .find(|n| n.starts_with("degraded:"))
+                    .map(|s| s.as_str())
+            }),
             argv: compiled.argv_strings(),
             exit_code: Some(code),
             cwd: spec.cwd.display().to_string(),

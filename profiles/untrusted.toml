@@ -5,6 +5,7 @@ audio = "none"
 input = "none"
 net = "none"
 seccomp = "strict"
+cache = "private"
 devices = []
 mask_exec = "sudo"
 rw = []

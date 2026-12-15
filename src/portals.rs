@@ -1,3 +1,4 @@
+#![allow(dead_code)] // Linux-only at call sites; kept type-checked on macOS
 //! `dbus = "portals"`: a filtered session-bus proxy instead of the whole bus.
 //!
 //! The proxy is name-based, so "talk to org.freedesktop.portal.Desktop" alone

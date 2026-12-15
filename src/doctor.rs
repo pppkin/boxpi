@@ -2,9 +2,12 @@
 //! here so a broken assumption shows up as a red line instead of a silent
 //! downgrade at run time.
 
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
 use crate::backend::bwrap;
+#[cfg(target_os = "linux")]
 use crate::policy;
 use crate::state;
 
@@ -19,6 +22,7 @@ pub fn which(cmd: &str) -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn fs_name(p: &Path) -> String {
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else {
         return "?".into()
@@ -52,6 +56,22 @@ fn ok(b: bool) -> &'static str {
 }
 
 pub fn run() -> Result<i32, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_run()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_run()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err("unsupported target OS (Linux bubblewrap / macOS seatbelt only)".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_run() -> Result<i32, String> {
     let mut bad = 0usize;
     let line = |status: &str, name: &str, detail: &str| {
         println!("{status:<8} {name:<34} {detail}");
@@ -182,6 +202,152 @@ pub fn run() -> Result<i32, String> {
         "cgroup v2 + user delegation",
         "/sys/fs/cgroup/cgroup.controllers",
     );
+    let st_writable = std::fs::create_dir_all(state::state_root()).is_ok();
+    line(
+        ok(st_writable),
+        "state dir",
+        &state::state_root().display().to_string(),
+    );
+    if !st_writable {
+        bad += 1;
+    }
+
+    println!();
+    if bad == 0 {
+        println!("doctor: everything ready");
+        Ok(0)
+    } else {
+        println!("doctor: {bad} item(s) need attention");
+        Ok(1)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_run() -> Result<i32, String> {
+    let mut bad = 0usize;
+    let line = |status: &str, name: &str, detail: &str| {
+        println!("{status:<8} {name:<34} {detail}");
+    };
+
+    let ver = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let arch = std::env::consts::ARCH;
+    line("INFO", "platform", &format!("macOS {ver} / {arch} (seatbelt backend)"));
+
+    let se = which("sandbox-exec");
+    line(ok(se.is_some()), "sandbox-exec", se.as_deref().unwrap_or("-"));
+    if se.is_none() {
+        bad += 1;
+    }
+    let envb = which("env");
+    line(ok(envb.is_some()), "/usr/bin/env (env -i allowlist)", envb.as_deref().unwrap_or("-"));
+    if envb.is_none() {
+        bad += 1;
+    }
+
+    // Real sandbox smoke test: start a trivial profile and run /usr/bin/true.
+    let smoke = std::process::Command::new("sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    line(ok(smoke), "sandbox-exec can start a sandbox", "");
+    if !smoke {
+        bad += 1;
+    }
+
+    // Real enforcement smoke test: a deny-write profile must stop touch.
+    let deny_path = std::env::temp_dir().join(format!("boxpi-doctor-deny-{}", std::process::id()));
+    let deny_profile = "(version 1)(deny default)(allow process-exec*)(allow process-fork)(allow file-read*)";
+    let denied = std::process::Command::new("sandbox-exec")
+        .args(["-p", deny_profile, "/usr/bin/touch"])
+        .arg(&deny_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| !s.success())
+        .unwrap_or(false)
+        && !deny_path.exists();
+    if deny_path.exists() {
+        let _ = std::fs::remove_file(&deny_path);
+    }
+    line(ok(denied), "seatbelt denies file-write* by default", "");
+    if !denied {
+        bad += 1;
+    }
+
+    // Overlay not available: intent maps to dir-persist (never writable $HOME).
+    line(
+        "INFO",
+        "overlay on $HOME",
+        "not available on macOS (no overlayfs) -> home=overlay-persist maps to dir-persist",
+    );
+    line(
+        "INFO",
+        "bwrap / seccomp / userns / cgroup",
+        "Linux-only; not used by the seatbelt backend",
+    );
+
+    let dbp = which("xdg-dbus-proxy");
+    line(
+        "INFO",
+        "xdg-dbus-proxy (dbus=portals)",
+        dbp.as_deref().unwrap_or("absent (Linux D-Bus capability; absent on macOS)"),
+    );
+
+    match crate::probe::run_gpu_smoke() {
+        None => line(
+            "SKIP",
+            "gpu metal compute/offscreen smoke",
+            "helper not built (missing clang/Metal SDK; see build.rs)",
+        ),
+        Some((code, txt)) => {
+            let summary = txt
+                .lines()
+                .filter(|l| !l.contains("sandbox_extension_issue_file failed"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            line(
+                if code == 0 { "ok" } else { "warn" },
+                "gpu metal compute/offscreen smoke",
+                &summary,
+            );
+        }
+    }
+    match crate::probe::gui_smoke_path() {
+        Some(p) => line("ok", "macOS GUI/screenshot helper", &p.display().to_string()),
+        None => line(
+            "SKIP",
+            "macOS GUI/screenshot helper",
+            "not built (missing clang/AppKit SDK; see build.rs)",
+        ),
+    }
+    let aqua = std::process::Command::new("launchctl")
+        .arg("managername")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    line(
+        if aqua == "Aqua" { "ok" } else { "INFO" },
+        "display session",
+        if aqua == "Aqua" {
+            "Aqua (WindowServer available for display profiles)"
+        } else if aqua.is_empty() {
+            "unknown (launchctl managername failed)"
+        } else {
+            "no Aqua session: display profiles cannot open windows in this session"
+        },
+    );
+
     let st_writable = std::fs::create_dir_all(state::state_root()).is_ok();
     line(
         ok(st_writable),

@@ -5,6 +5,7 @@ audio = "full"
 input = "none"
 net = "host"
 seccomp = "std"
+cache = "private"
 devices = ["gpu-render"]
 mask_exec = "sudo"
 rw = ["~/Documents", "~/Downloads", "~/Pictures"]

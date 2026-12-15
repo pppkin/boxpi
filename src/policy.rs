@@ -101,6 +101,31 @@ pub enum SeccompMode {
 /// Whether the box may create further user namespaces.
 /// `deny` = pass `--disable-userns --assert-userns-disabled` (the default);
 /// `allow` = let the application bring its own userns sandbox up (browsers).
+/// Where package-manager caches go. `private` (default) keeps writes inside
+/// the sandbox's own upper/private HOME; `shared` mounts an allowlist of host
+/// package caches through `passthrough` semantics (host-visible, before masks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheMode {
+    Private,
+    Shared,
+}
+
+impl Default for CacheMode {
+    fn default() -> Self {
+        CacheMode::Private
+    }
+}
+
+impl CacheMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CacheMode::Private => "private",
+            CacheMode::Shared => "shared",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UsernsMode {
@@ -128,6 +153,10 @@ pub struct Profile {
     pub input: Input,
     pub net: Net,
     pub seccomp: SeccompMode,
+    /// Package caches: `private` (default) or `shared` (host package caches
+    /// allowlisted in SHARED_CACHE_DIRS, mounted before masks)
+    #[serde(default)]
+    pub cache: CacheMode,
     #[serde(default = "default_userns")]
     pub userns: UsernsMode,
     #[serde(default)]
@@ -206,6 +235,11 @@ pub struct AppOverride {
     /// individual files inside can still be masked
     #[serde(default)]
     pub passthrough: Vec<String>,
+    /// Read-only host view (lives under the private HOME): readable host
+    /// content, writes are neutralised (tmp-overlay on Linux, symlink + deny on
+    /// macOS) unless a nested `rw`/`narrow` grants a specific child path
+    #[serde(default)]
+    pub ro: Vec<String>,
     /// App-scoped unmasking: must name concrete files, and identity material can
     /// never be unmasked
     #[serde(default)]
@@ -274,6 +308,38 @@ pub const DEFAULT_MASK_READ: &[&str] = &[
     "~/.lesshst",
 ];
 
+/// macOS-specific secret stores (keychain, browser profiles, messages) that the
+/// Linux list does not cover. Only expanded on macOS; missing paths are skipped.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_MASK_READ_MACOS: &[&str] = &[
+    "~/Library/Keychains",
+    "~/Library/Safari",
+    "~/Library/Messages",
+    "~/Library/Mail",
+    "~/Library/Cookies",
+    "~/Library/Application Support/Google/Chrome",
+    "~/Library/Application Support/Chromium",
+    "~/Library/Application Support/BraveSoftware",
+    "~/Library/Application Support/Firefox",
+    "~/Library/Application Support/Mozilla",
+    "~/Library/Application Support/Signal",
+    "~/Library/Application Support/discord",
+    "~/Library/Application Support/Telegram Desktop",
+    "~/Library/Application Support/Slack",
+    "~/Library/Application Support/Bitcoin",
+    "~/Library/Application Support/Electrum",
+    "~/Library/Application Support/Claude",
+    "~/Library/Application Support/Code/User/globalStorage",
+    "~/Library/Application Support/Cursor/User/globalStorage",
+    "~/Library/Application Support/opencode*",
+    "~/Library/Application Support/com.apple.TCC",
+    "~/Library/Caches/opencode-console",
+];
+
+/// macOS-specific user persistence surface (launchd user agents).
+#[cfg(target_os = "macos")]
+pub const DEFAULT_MASK_EXEC_DIRS_MACOS: &[&str] = &["~/Library/LaunchAgents"];
+
 /// Exec surface (dirs): reads pass through, writes vanish into a tmpfs overlay.
 pub const DEFAULT_MASK_EXEC_DIRS: &[&str] = &[
     "~/.config/fish/functions",
@@ -314,6 +380,32 @@ pub const DEFAULT_MASK_EXEC_FILES: &[&str] = &[
 
 pub const SUDO_BINARIES: &[&str] = &["/usr/bin/sudo", "/usr/bin/su", "/usr/bin/pkexec", "/usr/bin/doas"];
 
+/// Package-manager caches shared when `cache = "shared"`. Deliberately *not*
+/// the whole `~/.cache`: credential-bearing caches (e.g. opencode-console) and
+/// arbitrary app caches stay private. Entries that do not exist are skipped.
+pub const SHARED_CACHE_DIRS: &[&str] = &[
+    "~/.cache/pip",
+    "~/.cache/uv",
+    "~/.cache/node-gyp",
+    "~/.cache/yarn",
+    "~/.cache/pnpm",
+    "~/.cache/electron",
+    "~/.cache/electron-gyp",
+    "~/.cache/go-build",
+    "~/.cache/Homebrew",
+    "~/.npm/_cacache",
+    "~/.npm/_npx",
+    "~/.cargo/registry",
+    "~/.cargo/git",
+    "~/.bun/install/cache",
+    "~/.local/share/pnpm/store",
+    "~/go/pkg/mod",
+    "~/Library/Caches/Homebrew",
+    "~/Library/Caches/pnpm",
+    "~/Library/Caches/go-build",
+    "~/Library/pnpm/store",
+];
+
 /// Never unmaskable via `narrow`: unmasking these hands over an identity.
 fn hard_secret(p: &Path) -> bool {
     let s = p.to_string_lossy();
@@ -340,6 +432,7 @@ pub struct Overrides {
     pub ephemeral: bool,
     pub rw: Vec<String>,
     pub passthrough: Vec<String>,
+    pub ro: Vec<String>,
     pub mem: Option<String>,
     pub tasks: Option<u64>,
     pub cpu: Option<u32>,
@@ -359,6 +452,7 @@ pub struct Spec {
     pub input: Input,
     pub net: Net,
     pub seccomp: SeccompMode,
+    pub cache: CacheMode,
     pub userns: UsernsMode,
     pub devices: Vec<Device>,
     pub mask_read_dirs: Vec<PathBuf>,
@@ -367,6 +461,11 @@ pub struct Spec {
     pub mask_exec_files: Vec<PathBuf>,
     pub mask_exec_bins: Vec<PathBuf>,
     pub passthrough: Vec<PathBuf>,
+    /// Read-only host views (app `ro`): readable, host writes never land.
+    pub ro: Vec<PathBuf>,
+    /// Host package cache dirs mounted through passthrough semantics when
+    /// `cache = "shared"` (before the masks, so credential masks still win).
+    pub shared_caches: Vec<PathBuf>,
     pub narrow: Vec<PathBuf>,
     /// When a narrow target sits inside a wholly-masked parent directory, bind it
     /// back (rw) after the mask has been applied
@@ -390,14 +489,52 @@ impl Spec {
     /// blanked. Used by the summary printer.
     pub fn notes(&self) -> Vec<String> {
         let mut v = Vec::new();
+        let macos = cfg!(target_os = "macos");
+        if !self.ro.is_empty() {
+            v.push(format!(
+                "read-only host views (writes {} unless a deeper rw/narrow applies): {}",
+                if macos { "fail with EPERM" } else { "vanish into a tmp-overlay" },
+                self.ro
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        if self.cache == CacheMode::Shared {
+            if self.shared_caches.is_empty() {
+                v.push("cache=shared: no existing package cache directories found (nothing shared)".to_string());
+            } else {
+                v.push(format!(
+                    "shared package caches (host-writable, profile cache=shared): {}",
+                    self.shared_caches
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
+        }
         if !self.mask_read_files.is_empty() || !self.mask_read_dirs.is_empty() {
-            v.push("masked paths are empty content inside the box (not missing)".to_string());
+            if macos {
+                v.push("masked paths are unreadable (EPERM) inside the box (macOS seatbelt: deny, not blank)".to_string());
+            } else {
+                v.push("masked paths are empty content inside the box (not missing)".to_string());
+            }
         }
         if !self.mask_exec_files.is_empty() {
-            v.push("exec-surface files are readable, writes fail with EROFS (policy, not breakage)".to_string());
+            if macos {
+                v.push("exec-surface files are readable, writes fail with EPERM (policy, not breakage)".to_string());
+            } else {
+                v.push("exec-surface files are readable, writes fail with EROFS (policy, not breakage)".to_string());
+            }
         }
         if !self.mask_exec_dirs.is_empty() {
-            v.push("exec-surface directories are readable, writes vanish".to_string());
+            if macos {
+                v.push("exec-surface directories are readable, writes fail with EPERM".to_string());
+            } else {
+                v.push("exec-surface directories are readable, writes vanish".to_string());
+            }
         }
         let mut lim = Vec::new();
         if self.mem_max > 0 {
@@ -416,24 +553,33 @@ impl Spec {
             lim.push(format!("fsize={}M", self.fsize / 1024 / 1024));
         }
         if !lim.is_empty() {
-            v.push(format!("resource limits (systemd scope + rlimit): {}", lim.join(" ")));
+            if macos {
+                v.push(format!(
+                    "resource limits (rlimit; mem/tasks/cpu/tmpfs are Linux-only): {}",
+                    lim.join(" ")
+                ));
+            } else {
+                v.push(format!("resource limits (systemd scope + rlimit): {}", lim.join(" ")));
+            }
         } else {
             v.push("resource limits: **none** (mem/tasks/cpu/tmpfs/fsize unset)".to_string());
         }
-        if self.userns == UsernsMode::Allow {
-            v.push(
-                "userns=allow: the box may create more user namespaces (an app's own sandbox works), kernel attack surface grows"
-                    .to_string(),
-            );
-        }
-        if self.seccomp == SeccompMode::Off {
-            v.push("seccomp=off: no syscall filtering (ptrace/keyctl etc. are usable)".to_string());
-        }
-        if self.display != Display::Off {
-            v.push(
-                "display=wayland => any process in the box can read the host clipboard and primary selection (A3, measured)"
-                    .to_string(),
-            );
+        if !macos {
+            if self.userns == UsernsMode::Allow {
+                v.push(
+                    "userns=allow: the box may create more user namespaces (an app's own sandbox works), kernel attack surface grows"
+                        .to_string(),
+                );
+            }
+            if self.seccomp == SeccompMode::Off {
+                v.push("seccomp=off: no syscall filtering (ptrace/keyctl etc. are usable)".to_string());
+            }
+            if self.display != Display::Off {
+                v.push(
+                    "display=wayland => any process in the box can read the host clipboard and primary selection (A3, measured)"
+                        .to_string(),
+                );
+            }
         }
         for n in &self.narrow {
             v.push(format!(
@@ -508,9 +654,23 @@ fn risky_rw(p: &Path, home: &Path) -> bool {
     p == Path::new("/")
         || p == home
         || home.starts_with(p)
-        || ["/tmp", "/var/tmp", "/dev", "/proc", "/run", "/sys"]
-            .iter()
-            .any(|x| p.starts_with(x))
+        || [
+            "/tmp",
+            "/var/tmp",
+            "/dev",
+            "/proc",
+            "/run",
+            "/sys",
+            // macOS: /tmp -> /private/tmp, and temp_dir() lives under /var/folders
+            // (or /private/var/folders). Auto-granting a cwd there would expose a
+            // shared temp root just like Linux /tmp.
+            "/private/tmp",
+            "/private/var/tmp",
+            "/var/folders",
+            "/private/var/folders",
+        ]
+        .iter()
+        .any(|x| p.starts_with(x))
 }
 
 fn wildcard_eq(pat: &str, s: &str) -> bool {
@@ -612,6 +772,8 @@ pub fn resolve(
 
     // ---- masks ------------------------------------------------------------
     let mut read_pats: BTreeSet<&str> = DEFAULT_MASK_READ.iter().copied().collect();
+    #[cfg(target_os = "macos")]
+    read_pats.extend(DEFAULT_MASK_READ_MACOS.iter().copied());
     for p in profile.mask_read.iter().chain(app.map(|a| a.mask_read.iter()).into_iter().flatten()) {
         read_pats.insert(p.as_str());
     }
@@ -630,7 +792,10 @@ pub fn resolve(
 
     let mut mask_exec_dirs = Vec::new();
     let mut mask_exec_files = Vec::new();
-    for pat in DEFAULT_MASK_EXEC_DIRS {
+    let mut exec_dir_pats: Vec<&str> = DEFAULT_MASK_EXEC_DIRS.to_vec();
+    #[cfg(target_os = "macos")]
+    exec_dir_pats.extend(DEFAULT_MASK_EXEC_DIRS_MACOS.iter().copied());
+    for pat in exec_dir_pats {
         for p in expand(pat) {
             if p.is_dir() {
                 mask_exec_dirs.push(p);
@@ -721,14 +886,15 @@ pub fn resolve(
                     let before = mask_read_dirs.len() + mask_read_files.len();
                     mask_read_dirs.retain(|x| x != &p);
                     mask_read_files.retain(|x| x != &p);
-                    if mask_read_dirs.len() + mask_read_files.len() == before {
-                        // Not in the list: either it is covered by a wholly-masked parent
-                        // (so it must be bound back), or nothing masked it in the first place
-                        if mask_read_dirs.iter().any(|d| p.starts_with(d)) {
-                            narrow_rebind.push(p.clone());
-                        } else {
-                            eprintln!("boxpi: narrow {} was not masked anyway (harmless)", p.display());
-                        }
+                    let removed = mask_read_dirs.len() + mask_read_files.len() < before;
+                    // If a parent directory is still masked, the target must be bound
+                    // back even when the file was also listed explicitly (e.g. the
+                    // default mask lists ~/.pi/agent/auth.json *and* a profile masks
+                    // the whole ~/.pi). Otherwise nothing masked it in the first place.
+                    if mask_read_dirs.iter().any(|d| d != &p && p.starts_with(d)) {
+                        narrow_rebind.push(p.clone());
+                    } else if !removed {
+                        eprintln!("boxpi: narrow {} was not masked anyway (harmless)", p.display());
                     }
                     narrow.push(p);
                 }
@@ -757,7 +923,67 @@ pub fn resolve(
     passthrough.sort();
     passthrough.dedup();
 
+    // ---- ro: read-only host views (private-HOME symlink / tmp-overlay) -----
+    let mut ro: Vec<PathBuf> = Vec::new();
+    for p in app
+        .map(|a| a.ro.iter())
+        .into_iter()
+        .flatten()
+        .chain(ov.ro.iter())
+    {
+        for x in expand(p) {
+            if x == host_home || host_home.starts_with(&x) {
+                return Err(format!(
+                    "ro cannot be $HOME or an ancestor of it ({}): that hides the sandbox HOME",
+                    x.display()
+                ));
+            }
+            ro.push(x);
+        }
+    }
+    ro.sort();
+    ro.dedup();
+
     // ---- extra env from the app file (literals, never inherited) ----------
+    // Exact same path in `ro` and a writable grant is contradictory. Nested
+    // paths are ordered by depth in the backends: the more specific grant wins
+    // (`ro ~/.pi` + `rw ~/.pi/agent/sessions`, or `rw ~/.pi/agent` +
+    // `ro ~/.pi/agent/extensions`).
+    for w in passthrough.iter().chain(rw.iter()) {
+        for r in &ro {
+            if r == w {
+                return Err(format!(
+                    "policy conflict: {} is both ro and writable; drop one of the two",
+                    r.display()
+                ));
+            }
+        }
+    }
+
+    // ---- shared package caches (profile cache = "shared") ------------------
+    let mut shared_caches: Vec<PathBuf> = Vec::new();
+    if profile.cache == CacheMode::Shared {
+        for pat in SHARED_CACHE_DIRS {
+            for p in expand(pat) {
+                if p.is_dir() {
+                    shared_caches.push(p);
+                }
+            }
+        }
+        shared_caches.sort();
+        shared_caches.dedup();
+        for w in &shared_caches {
+            for r in &ro {
+                if r == w {
+                    return Err(format!(
+                        "policy conflict: {} is both ro and a shared cache; drop one of the two",
+                        r.display()
+                    ));
+                }
+            }
+        }
+    }
+
     let mut env_extra: Vec<(String, String)> = Vec::new();
     if let Some(a) = app {
         for (k, v) in &a.env {
@@ -820,6 +1046,7 @@ pub fn resolve(
         input: profile.input,
         net,
         seccomp: profile.seccomp,
+        cache: profile.cache,
         userns,
         devices,
         mask_read_dirs,
@@ -828,6 +1055,8 @@ pub fn resolve(
         mask_exec_files,
         mask_exec_bins,
         passthrough,
+        ro,
+        shared_caches,
         narrow,
         narrow_rebind,
         env_extra,
@@ -935,6 +1164,66 @@ mod tests {
     }
 
     #[test]
+    fn narrow_rebinds_even_when_also_explicitly_masked() {
+        let d = scratch("narrow-parent");
+        let pi = d.join("pi");
+        let auth = pi.join("agent/auth.json");
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(&auth, "x").unwrap();
+
+        let mut p = base_profile();
+        p.mask_read = vec![pi.display().to_string(), auth.display().to_string()];
+        let app = AppOverride {
+            reason: "test".into(),
+            narrow: vec![auth.display().to_string()],
+            ..Default::default()
+        };
+        let ov = Overrides::default();
+        let spec = resolve("agent", &p, Some(&app), "k", vec!["/bin/true".into()], d.clone(), &ov).unwrap();
+        assert!(spec.mask_read_dirs.contains(&pi));
+        assert!(!spec.mask_read_files.contains(&auth));
+        assert_eq!(spec.narrow_rebind, vec![auth.clone()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ro_nested_grants_resolve_and_equal_conflicts_fail() {
+        let d = scratch("ro-nested");
+        let pi = d.join(".pi");
+        let sessions = pi.join("agent/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let p = base_profile();
+        let ov = Overrides::default();
+        let cmd = vec!["/bin/true".into()];
+
+        // ro parent + rw child and rw parent + ro child are ordered by depth.
+        let app = AppOverride {
+            ro: vec![pi.display().to_string()],
+            rw: vec![sessions.display().to_string()],
+            ..Default::default()
+        };
+        let spec = resolve("agent", &p, Some(&app), "k", cmd.clone(), d.clone(), &ov).unwrap();
+        assert!(spec.ro.contains(&pi));
+        assert!(spec.rw.contains(&sessions));
+
+        let app = AppOverride {
+            rw: vec![pi.display().to_string()],
+            ro: vec![sessions.display().to_string()],
+            ..Default::default()
+        };
+        assert!(resolve("agent", &p, Some(&app), "k", cmd.clone(), d.clone(), &ov).is_ok());
+
+        // The exact same path cannot be both ro and rw.
+        let app = AppOverride {
+            ro: vec![pi.display().to_string()],
+            rw: vec![pi.display().to_string()],
+            ..Default::default()
+        };
+        assert!(resolve("agent", &p, Some(&app), "k", cmd, d.clone(), &ov).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn wildcard() {
         assert!(wildcard_eq("opencode*", "opencode"));
         assert!(wildcard_eq("opencode*", "opencode-cli"));
@@ -950,6 +1239,16 @@ mod tests {
             let p: Profile = toml::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(!p.mask_exec.is_empty());
         }
+        let (_, agent) = BUILTIN_PROFILES.iter().find(|(n, _)| *n == "agent").unwrap();
+        let a: Profile = toml::from_str(agent).unwrap();
+        assert_eq!(a.cache, CacheMode::Shared);
+        let (_, untrusted) = BUILTIN_PROFILES.iter().find(|(n, _)| *n == "untrusted").unwrap();
+        let u: Profile = toml::from_str(untrusted).unwrap();
+        assert_eq!(u.cache, CacheMode::Private);
+        let no_cache = "home = \"ro\"\ndisplay = \"none\"\ndbus = \"none\"\naudio = \"none\"\ninput = \"none\"\nnet = \"host\"\nseccomp = \"std\"\n";
+        assert_eq!(toml::from_str::<Profile>(no_cache).unwrap().cache, CacheMode::Private);
+        let bad_cache = format!("{no_cache}cache = \"sometimes\"\n");
+        assert!(toml::from_str::<Profile>(&bad_cache).is_err());
     }
 
     #[test]

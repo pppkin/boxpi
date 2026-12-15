@@ -1,0 +1,1148 @@
+//! macOS Seatbelt backend: policy -> SBPL profile + `sandbox-exec` argv.
+//!
+//! macOS has no overlayfs and no mount/pid/net namespaces, so the mapping is
+//! deliberately fail-closed (docs/boundary.md §6.5, §12):
+//!
+//!   * `(deny default)`, then `(allow file-read*)` with explicit
+//!     `(deny file-read*)` rules for the secret masks.
+//!   * `(deny file-write*)` globally; only temp/home/passthrough/rw/narrow
+//!     paths are allowed back with subpath/literal filters. Masks are appended
+//!     again after the grants, so a broad `rw` can never unmask a path.
+//!   * `overlay-persist` maps to `dir-persist` (a private HOME under the
+//!     key's state directory). It never falls back to a writable real `$HOME`.
+//!     `overlay-ephemeral` uses a fresh private HOME wiped at launch.
+//!   * Wayland/X11 and seccomp/userns/cgroup limits are Linux-only. On macOS
+//!     `display != none` maps to a WindowServer mach lookup (pasteboard still
+//!     denied); GPU grants add IOKit open plus MTLCompilerService. Anything
+//!     else prints a note and grants nothing.
+//!   * SBPL is last-match-wins, which is why rule order matters here.
+
+use std::ffi::OsString;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+use crate::backend::{Backend, Compiled, Runtime};
+use crate::envs;
+use crate::policy::{
+    Audio, Dbus, Device, Display, HomeMode, Input, Net, SeccompMode, Spec, UsernsMode,
+};
+use crate::state::{state_root, KeyDirs};
+
+pub struct SeatbeltBackend;
+
+impl Backend for SeatbeltBackend {
+    fn name(&self) -> &'static str {
+        "seatbelt"
+    }
+    fn compile(&self, spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, String> {
+        compile(spec, dirs, rt)
+    }
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn sbpl_str(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn filter_for(p: &Path) -> &'static str {
+    if p.is_dir() {
+        "subpath"
+    } else {
+        "literal"
+    }
+}
+
+/// Append `(<action> (<filter> "<path>"))`. SBPL is last-match-wins.
+fn rule(dst: &mut String, action: &str, filt: &str, p: &Path) {
+    dst.push('(');
+    dst.push_str(action);
+    dst.push_str(" (");
+    dst.push_str(filt);
+    dst.push(' ');
+    dst.push_str(&sbpl_str(p));
+    dst.push_str("))\n");
+}
+
+fn rule_name(dst: &mut String, action: &str, service: &str) {
+    dst.push('(');
+    dst.push_str(action);
+    dst.push_str(" mach-lookup (global-name \"");
+    dst.push_str(service);
+    dst.push_str("\"))\n");
+}
+
+fn mkdir_700(p: &Path) -> Result<(), String> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(p)
+        .map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Wipe + recreate a directory under the key's state root (used for the
+/// ephemeral HOME, private TMPDIR and XDG_RUNTIME_DIR). Never touches paths
+/// outside boxpi's own state directory.
+fn reset_dir(p: &Path, dirs: &KeyDirs) -> Result<(), String> {
+    // Defensive: only ever delete under dirs.root.
+    if !p.starts_with(&dirs.root) {
+        return Err(format!(
+            "refusing to reset {} outside the key state dir {}",
+            p.display(),
+            dirs.root.display()
+        ));
+    }
+    match std::fs::symlink_metadata(p) {
+        Ok(md) if md.is_dir() => {
+            std::fs::remove_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        Ok(_) => {
+            std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    }
+    mkdir_700(p)
+}
+
+/// Move a pre-existing entry inside the private HOME out of the way before a
+/// passthrough/rw symlink takes its place (keeps container-local data instead
+/// of deleting it; the backup stays inside the key's private HOME).
+fn backup_existing(p: &Path) -> Result<(), String> {
+    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("entry");
+    for i in 0..1000 {
+        let cand = p.with_file_name(if i == 0 {
+            format!("{name}.boxpi-local")
+        } else {
+            format!("{name}.boxpi-local-{i}")
+        });
+        if std::fs::symlink_metadata(&cand).is_err() {
+            std::fs::rename(p, &cand).map_err(|e| format!("{}: {e}", p.display()))?;
+            return Ok(());
+        }
+    }
+    Err(format!("{}: too many local backups", p.display()))
+}
+
+/// Create parent directories for `target` inside `home` without ever following
+/// a symlink (returns false if an ancestor is a symlink, in which case the
+/// caller should skip creating the entry).
+fn ensure_private_parents(home: &Path, target: &Path) -> Result<bool, String> {
+    let rel = match target.strip_prefix(home) {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return Ok(true);
+    }
+    let mut cur = home.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => return Ok(false),
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => {
+                backup_existing(&cur)?;
+                mkdir_700(&cur)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => mkdir_700(&cur)?,
+            Err(e) => return Err(format!("{}: {e}", cur.display())),
+        }
+    }
+    Ok(true)
+}
+
+/// Read-only view of host home toolchain/config paths in the private HOME.
+/// On Linux the overlay exposes these at `$HOME/...`; macOS cannot overlay, so
+/// symlink them (writes still fail unless an explicit grant allows the host
+/// target). Existing private entries are never clobbered.
+const HOME_READONLY_LINKS: &[&str] = &[
+    ".rustup",
+    ".cargo/config.toml",
+    ".cargo/config",
+    ".gitconfig",
+    ".config/git/config",
+    ".nvm",
+    ".pyenv",
+    ".rbenv",
+    ".asdf",
+    ".volta",
+    ".sdkman",
+    ".ghcup",
+    ".deno",
+    ".bun/install/global",
+    ".local/share/uv",
+    ".bashrc",
+    ".bash_profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".profile",
+];
+
+fn link_readonly_view(home: &Path, host_home: &Path) -> Result<(), String> {
+    for rel in HOME_READONLY_LINKS {
+        let src = host_home.join(rel);
+        if !src.exists() {
+            continue;
+        }
+        let dest = home.join(rel);
+        if !ensure_private_parents(home, &dest)? {
+            continue;
+        }
+        match std::fs::symlink_metadata(&dest) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", dest.display())),
+        }
+        std::os::unix::fs::symlink(&src, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// In a private HOME (macOS dir-persist / ephemeral), a policy path like
+/// `~/.pi` refers to the *host* path, but the app resolves `$HOME/.pi` under
+/// the sandbox's private HOME. Mirror every explicit grant that lives under the
+/// real `$HOME` back into the private HOME with a symlink, matching the Linux
+/// overlay/dir-persist behaviour where `$HOME/.pi` is the real shared path.
+fn link_grants_into_home(home: &Path, host_home: &Path, grants: &[PathBuf]) -> Result<(), String> {
+    for g in grants {
+        let g = canonical(g);
+        let rel = match g.strip_prefix(host_home) {
+            Ok(r) if !r.as_os_str().is_empty() => r.to_path_buf(),
+            _ => continue,
+        };
+        let dest = home.join(&rel);
+        let comps: Vec<_> = rel.components().collect();
+        let mut cur = home.to_path_buf();
+        let mut through_symlink = false;
+        for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+            cur.push(comp.as_os_str());
+            match std::fs::symlink_metadata(&cur) {
+                Ok(md) if md.file_type().is_symlink() => {
+                    // A broader grant already mapped this prefix; the nested
+                    // grant is reachable through it.
+                    through_symlink = true;
+                    break;
+                }
+                Ok(md) if md.is_dir() => {}
+                Ok(_) => {
+                    backup_existing(&cur)?;
+                    mkdir_700(&cur)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => mkdir_700(&cur)?,
+                Err(e) => return Err(format!("{}: {e}", cur.display())),
+            }
+        }
+        if through_symlink {
+            continue;
+        }
+        match std::fs::symlink_metadata(&dest) {
+            Ok(md) if md.file_type().is_symlink() => {
+                if std::fs::read_link(&dest).map(|t| t == g).unwrap_or(false) {
+                    continue;
+                }
+                std::fs::remove_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            }
+            Ok(md) if md.is_dir() => {
+                let empty = std::fs::read_dir(&dest)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                if empty {
+                    std::fs::remove_dir(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+                } else {
+                    backup_existing(&dest)?;
+                }
+            }
+            Ok(_) => backup_existing(&dest)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", dest.display())),
+        }
+        std::os::unix::fs::symlink(&g, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// Secret masks: deny read *and* write. On Linux the content is blanked via a
+/// stub/tmpfs; Seatbelt can only deny, so access fails with EPERM instead of
+/// returning 0 bytes (boundary.md §6.5).
+fn mirror_in_private(host_home: &Path, private_home: Option<&Path>, p: &Path) -> Option<PathBuf> {
+    let home = private_home?;
+    let rel = p.strip_prefix(host_home).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    Some(home.join(rel))
+}
+
+fn append_secret_masks(p: &mut String, spec: &Spec, host_home: &Path, private_home: Option<&Path>) {
+    for d in &spec.mask_read_dirs {
+        let d = canonical(d);
+        rule(p, "deny file-read*", "subpath", &d);
+        rule(p, "deny file-write*", "subpath", &d);
+        if let Some(m) = mirror_in_private(host_home, private_home, &d) {
+            rule(p, "deny file-read*", "subpath", &m);
+            rule(p, "deny file-write*", "subpath", &m);
+        }
+    }
+    for f in &spec.mask_read_files {
+        let f = canonical(f);
+        rule(p, "deny file-read*", "literal", &f);
+        rule(p, "deny file-write*", "literal", &f);
+        if let Some(m) = mirror_in_private(host_home, private_home, &f) {
+            rule(p, "deny file-read*", "literal", &m);
+            rule(p, "deny file-write*", "literal", &m);
+        }
+    }
+}
+
+/// Exec surface: readable, writes denied (Linux: tmp-overlay or ro-bind EROFS).
+fn append_exec_masks(p: &mut String, spec: &Spec, host_home: &Path, private_home: Option<&Path>) {
+    for d in &spec.mask_exec_dirs {
+        let d = canonical(d);
+        rule(p, "deny file-write*", "subpath", &d);
+        if let Some(m) = mirror_in_private(host_home, private_home, &d) {
+            rule(p, "deny file-write*", "subpath", &m);
+        }
+    }
+    for f in &spec.mask_exec_files {
+        let f = canonical(f);
+        rule(p, "deny file-write*", "literal", &f);
+        if let Some(m) = mirror_in_private(host_home, private_home, &f) {
+            rule(p, "deny file-write*", "literal", &m);
+        }
+    }
+    for b in &spec.mask_exec_bins {
+        let b = canonical(b);
+        rule(p, "deny process-exec*", "literal", &b);
+        rule(p, "deny file-read*", "literal", &b);
+    }
+}
+
+/// (path, is_dir): container sockets are files; their parent runtime dirs are
+/// subpaths. Both are denied for read and write.
+fn container_denies(spec: &Spec) -> Vec<(PathBuf, bool)> {
+    let home = canonical(&spec.host_home);
+    let mut v: Vec<(PathBuf, bool)> = vec![
+        ("/var/run/docker.sock".into(), false),
+        ("/run/docker.sock".into(), false),
+        ("/run/podman/podman.sock".into(), false),
+        ("/run/docker".into(), true),
+        ("/run/podman".into(), true),
+    ];
+    for (rel, dir) in [
+        (".docker/run", true),
+        (".docker/desktop", true),
+        (".orbstack/run", true),
+        (".docker/run/docker.sock", false),
+        (".docker/desktop/docker.sock", false),
+        (".orbstack/run/docker.sock", false),
+        (".colima/default/docker.sock", false),
+        (".lima/default/sock/docker.sock", false),
+        ("Library/Containers/com.docker.docker/Data", true),
+    ] {
+        v.push((home.join(rel), dir));
+    }
+    v
+}
+
+pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, String> {
+    let mut notes: Vec<String> = Vec::new();
+    let host_home = canonical(&spec.host_home);
+    let state = canonical(&state_root());
+
+    // ---- home mapping (macOS has no overlayfs) ----------------------------
+    let (home_label, home_env, home_writable): (&str, PathBuf, bool) = match spec.home {
+        HomeMode::Ro => ("ro", host_home.clone(), false),
+        HomeMode::DirPersist => {
+            mkdir_700(&dirs.apphome)?;
+            ("dir-persist", canonical(&dirs.apphome), true)
+        }
+        HomeMode::OverlayPersist => {
+            mkdir_700(&dirs.apphome)?;
+            notes.push(
+                "degraded: macOS has no overlayfs -> home=overlay-persist mapped to dir-persist \
+                 (private HOME under ~/.local/state/boxpi/<key>/home; the real $HOME stays read-only)"
+                    .to_string(),
+            );
+            ("dir-persist", canonical(&dirs.apphome), true)
+        }
+        HomeMode::OverlayEphemeral => {
+            let eph = dirs.root.join("ephemeral-home");
+            reset_dir(&eph, dirs)?;
+            notes.push(
+                "degraded: macOS has no overlayfs -> home=overlay-ephemeral mapped to a fresh \
+                 private HOME (wiped at launch; nothing is persisted)"
+                    .to_string(),
+            );
+            ("ephemeral-home", canonical(&eph), true)
+        }
+    };
+
+    // Explicit host-home grants (passthrough / rw / narrow) must be visible at
+    // the same relative path under the private HOME, otherwise `$HOME/.pi`
+    // points at an empty private directory on macOS while Linux sees the real
+    // path. This creates symlinks only inside the private HOME and only for
+    // paths the policy already granted.
+    if home_writable {
+        link_readonly_view(&home_env, &host_home)?;
+        let mut grants: Vec<PathBuf> = Vec::new();
+        grants.extend(spec.passthrough.iter().cloned());
+        grants.extend(spec.ro.iter().cloned());
+        grants.extend(spec.shared_caches.iter().cloned());
+        grants.extend(spec.rw.iter().cloned());
+        grants.extend(spec.narrow.iter().cloned());
+        // Broader grants must be mapped before nested ones so the nested path
+        // is reached through the parent symlink instead of creating a shadow
+        // directory that then gets backed up.
+        grants.sort_by_key(|p| p.components().count());
+        grants.dedup();
+        link_grants_into_home(&home_env, &host_home, &grants)?;
+    }
+    let private_mask_home = if home_writable {
+        Some(home_env.as_path())
+    } else {
+        None
+    };
+
+    // Private scratch dirs. Linux uses a fresh tmpfs for /tmp; macOS cannot
+    // mount one, so TMPDIR points into the key's state dir and host /tmp stays
+    // unwritable.
+    let tmp = dirs.root.join("tmp");
+    reset_dir(&tmp, dirs)?;
+    let run = dirs.root.join("run");
+    reset_dir(&run, dirs)?;
+    let tmp = canonical(&tmp);
+    let run = canonical(&run);
+    let key_root = canonical(&dirs.root);
+    let mut cleanup: Vec<PathBuf> = vec![tmp.clone(), run.clone()];
+    if spec.home == HomeMode::OverlayEphemeral {
+        cleanup.push(canonical(&dirs.root.join("ephemeral-home")));
+    }
+
+    // ---- notes / degradation visibility -----------------------------------
+    if spec.seccomp != SeccompMode::Off || spec.userns == UsernsMode::Allow {
+        notes.push(
+            "macOS backend: seccomp and userns are Linux-only; the Seatbelt profile is deny-default \
+             instead of a syscall filter / user namespace"
+                .to_string(),
+        );
+    }
+    let gpu_granted = spec.devices.iter().any(|d| {
+        matches!(d, Device::Gpu | Device::GpuRender | Device::Nvidia)
+    });
+    if gpu_granted {
+        notes.push(
+            "macOS GPU: IOKit device access + com.apple.MTLCompilerService (Metal shader compiler) \
+             granted; compute and offscreen render use the platform Metal path"
+                .to_string(),
+        );
+    }
+    if spec.display != Display::Off {
+        notes.push(format!(
+            "display={} maps to a macOS WindowServer connection (no Wayland/X11); clipboard/\
+             pasteboard stays denied and desktop screen capture still requires TCC Screen Recording",
+            spec.display.label()
+        ));
+    }
+    if spec.mem_max > 0 || spec.tasks_max > 0 || spec.cpu_quota > 0 || spec.tmpfs_size > 0 {
+        notes.push(
+            "resource limits: mem/tasks/cpu/tmpfs are Linux systemd/bwrap-only and not enforced on \
+             macOS (RLIMIT_CORE=0 / RLIMIT_FSIZE / RLIMIT_NOFILE still apply)"
+                .to_string(),
+        );
+    }
+
+    // ---- profile ----------------------------------------------------------
+    let mut p = String::new();
+    p.push_str("(version 1)\n");
+    p.push_str("(deny default)\n");
+
+    p.push_str("; --- process / basic system operations ---\n");
+    p.push_str("(allow process-exec*)\n");
+    p.push_str("(allow process-fork)\n");
+    p.push_str("(allow signal (target same-sandbox))\n");
+    p.push_str("(allow sysctl-read)\n");
+    p.push_str("(allow ipc-posix-shm)\n");
+    // Minimal safe baseline services: logging, user/group lookup, network
+    // configuration and certificate trust evaluation (TLS verification in curl,
+    // cargo and friends needs TrustEvaluationAgent). Everything else stays denied
+    // unless an explicit capability asks for it.
+    p.push_str("(allow system-info)\n");
+    for svc in [
+        "com.apple.system.logger",
+        "com.apple.logd",
+        "com.apple.TrustEvaluationAgent",
+        "com.apple.trustd.agent",
+        "com.apple.trustd",
+        "com.apple.system.opendirectoryd.libinfo",
+        "com.apple.SystemConfiguration.configd",
+    ] {
+        rule_name(&mut p, "allow", svc);
+    }
+    // Clipboard / window server / security daemons stay denied in the baseline.
+    rule_name(&mut p, "deny", "com.apple.pasteboard.1");
+    rule_name(&mut p, "deny", "com.apple.windowserver.active");
+    rule_name(&mut p, "deny", "com.apple.securityd");
+    if spec.display != Display::Off {
+        // macOS equivalent of a display server: a WindowServer client connection.
+        // Pasteboard remains denied above; TCC still governs desktop capture.
+        rule_name(&mut p, "allow", "com.apple.windowserver.active");
+    }
+
+    if spec.audio == Audio::Full {
+        for svc in [
+            "com.apple.audio.coreaudiod",
+            "com.apple.audio.audiohald",
+            "com.apple.audio.AudioComponentRegistrar",
+            "com.apple.audio.AudioQueueServer",
+            "com.apple.audio.SystemSoundServer",
+        ] {
+            rule_name(&mut p, "allow", svc);
+        }
+    }
+
+    if !spec.devices.is_empty() || spec.input != Input::Off {
+        // macOS has no /dev/dri or /dev/input; GPU/HID access goes through IOKit.
+        p.push_str("(allow iokit-open)\n");
+        for d in &spec.devices {
+            p.push_str(&format!("; device grant: {d:?}\n"));
+        }
+        if gpu_granted {
+            // Metal runtime shader compilation talks to this XPC service; without
+            // it makeLibraryWithSource/newComputePipelineState fails with
+            // "Unable to reach MTLCompilerService ... Sandbox restriction".
+            rule_name(&mut p, "allow", "com.apple.MTLCompilerService");
+        }
+        if spec.input != Input::Off {
+            p.push_str("; input grant (HID via IOKit)\n");
+        }
+    }
+
+    // ---- network ----------------------------------------------------------
+    // Host network grants IP sockets (and bind/inbound), not arbitrary host
+    // Unix sockets: those are only granted explicitly (dbus proxy, etc.).
+    match spec.net {
+        Net::Host => {
+            p.push_str("(allow network-outbound (remote ip))\n");
+            p.push_str("(allow network-inbound)\n");
+            p.push_str("(allow network-bind)\n");
+            p.push_str("(allow system-socket)\n");
+        }
+        Net::Off => p.push_str("(deny network*)\n"),
+    }
+
+    // ---- filesystem: reads open, writes denied ----------------------------
+    p.push_str("; reads are open by default; masks are appended below\n");
+    p.push_str("(allow file-read*)\n");
+    p.push_str("; writes are denied by default; explicit grants are appended below\n");
+    p.push_str("(deny file-write*)\n");
+    for dev in ["/dev/null", "/dev/tty"] {
+        rule(&mut p, "allow file-write*", "literal", Path::new(dev));
+    }
+    if spec.net == Net::Host {
+        // macOS resolves DNS through mDNSResponder's Unix socket; it is the one
+        // host Unix socket a host-network box always needs.
+        let mdns = canonical(Path::new("/private/var/run/mDNSResponder"));
+        rule(&mut p, "allow file-read*", "literal", &mdns);
+        rule(&mut p, "allow file-write*", "literal", &mdns);
+        rule(&mut p, "allow network-outbound", "literal", &mdns);
+    }
+
+    // Host path grants: real binds (passthrough, shared caches, rw) and ro
+    // views, emitted broad-to-narrow so the more specific path wins
+    // (SBPL is last-match-wins). Masks are appended afterwards and still
+    // override every grant.
+    let mut host_grants: Vec<(usize, bool, &Path)> = Vec::new();
+    for pth in &spec.passthrough {
+        host_grants.push((pth.components().count(), true, pth.as_path()));
+    }
+    for pth in &spec.shared_caches {
+        host_grants.push((pth.components().count(), true, pth.as_path()));
+    }
+    for pth in &spec.ro {
+        host_grants.push((pth.components().count(), false, pth.as_path()));
+    }
+    for pth in &spec.rw {
+        host_grants.push((pth.components().count(), true, pth.as_path()));
+    }
+    host_grants.sort_by_key(|(depth, _, pth)| (*depth, *pth));
+    for (_, writable, pth) in host_grants {
+        let pth = canonical(pth);
+        let f = filter_for(&pth);
+        if writable {
+            rule(&mut p, "allow file-write*", f, &pth);
+        } else {
+            rule(&mut p, "deny file-write*", f, &pth);
+        }
+    }
+
+    // secret masks + exec surface (always after host grants)
+    append_secret_masks(&mut p, spec, &host_home, private_mask_home);
+    append_exec_masks(&mut p, spec, &host_home, private_mask_home);
+
+    // Hide boxpi's state directory (other apps' private homes/temp dirs and
+    // overlay uppers); then allow only this key's own dirs.
+    rule(&mut p, "deny file-read*", "subpath", &state);
+    rule(&mut p, "deny file-write*", "subpath", &state);
+    for a in [&state, &key_root] {
+        rule(&mut p, "allow file-read-metadata", "literal", a);
+    }
+    if home_writable {
+        rule(&mut p, "allow file-read*", "subpath", &home_env);
+        rule(&mut p, "allow file-write*", "subpath", &home_env);
+    }
+    for d in [&tmp, &run] {
+        rule(&mut p, "allow file-read*", "subpath", d);
+        rule(&mut p, "allow file-write*", "subpath", d);
+    }
+
+    // narrow: app-scoped unmasking (readable/writable inside the box). A target
+    // inside a wholly-masked directory also needs a literal allow after the
+    // mask; on macOS every narrow target gets one because the private HOME's
+    // symlink would otherwise land on the host path under the global write deny.
+    let mut narrow_targets: Vec<PathBuf> = Vec::new();
+    for pth in spec.narrow.iter().chain(spec.narrow_rebind.iter()) {
+        let p = canonical(pth);
+        if !narrow_targets.contains(&p) {
+            narrow_targets.push(p);
+        }
+    }
+    for pth in narrow_targets {
+        let f = filter_for(&pth);
+        rule(&mut p, "allow file-read*", f, &pth);
+        rule(&mut p, "allow file-write*", f, &pth);
+        if let Some(parent) = pth.parent() {
+            rule(&mut p, "allow file-read-metadata", "literal", parent);
+        }
+    }
+
+    // container sockets: never reachable (even if the host runs Docker Desktop)
+    for (c, is_dir) in container_denies(spec) {
+        let c = canonical(&c);
+        let f = if is_dir { "subpath" } else { "literal" };
+        rule(&mut p, "deny file-read*", f, &c);
+        rule(&mut p, "deny file-write*", f, &c);
+        if !is_dir {
+            // network* / (remote ip) does not cover Unix sockets, but a broad
+            // network-outbound rule would; deny the socket explicitly as well
+            // (SBPL last-match-wins).
+            rule(&mut p, "deny network-outbound", "literal", &c);
+            rule(&mut p, "deny network-bind", "literal", &c);
+        }
+    }
+
+    // dbus = portals: the runtime already started xdg-dbus-proxy; expose only
+    // its socket (macOS normally has no D-Bus, so this fails closed upstream).
+    let mut dbus_socket: Option<PathBuf> = None;
+    if spec.dbus == Dbus::Portals {
+        match rt.dbus_socket.as_ref() {
+            Some(sock) => {
+                let sock = canonical(sock);
+                rule(&mut p, "allow file-read*", "literal", &sock);
+                rule(&mut p, "allow file-write*", "literal", &sock);
+                rule(&mut p, "allow network-outbound", "literal", &sock);
+                dbus_socket = Some(sock);
+            }
+            None => notes.push(
+                "dbus=portals is Linux-only (xdg-dbus-proxy): no D-Bus session/portal capability is \
+                 granted on macOS (fail-closed)"
+                    .to_string(),
+            ),
+        }
+    }
+
+    // ---- environment ------------------------------------------------------
+    let mut env = envs::select(spec, None);
+    // Linux audio transports do not exist on macOS (audio=full maps to a
+    // CoreAudio mach-lookup allowlist instead).
+    env.retain(|(k, _)| k != "PULSE_SERVER" && k != "PIPEWIRE_REMOTE");
+    if spec.dbus == Dbus::Portals && dbus_socket.is_none() {
+        env.retain(|(k, _)| k != "DBUS_SESSION_BUS_ADDRESS");
+    }
+    let set = |env: &mut Vec<(String, String)>, k: &str, v: String| {
+        env.retain(|(x, _)| x != k);
+        env.push((k.to_string(), v));
+    };
+    set(&mut env, "HOME", home_env.display().to_string());
+    set(&mut env, "TMPDIR", tmp.display().to_string());
+    set(&mut env, "XDG_RUNTIME_DIR", run.display().to_string());
+    if let Some(sock) = &dbus_socket {
+        set(
+            &mut env,
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", sock.display()),
+        );
+    }
+    for (k, v) in &spec.env_extra {
+        set(&mut env, k, v.clone());
+    }
+    for (k, v) in [
+        ("BOXPI_INSIDE", "1".to_string()),
+        ("BOXPI_PROFILE", spec.profile.clone()),
+        ("BOXPI_KEY", spec.key.clone()),
+    ] {
+        set(&mut env, k, v);
+    }
+
+    // ---- argv: sandbox-exec -p PROFILE env -i K=V ... COMMAND -----------
+    let mut args: Vec<OsString> = Vec::new();
+    args.push(OsString::from("-p"));
+    args.push(OsString::from(p));
+    args.push(OsString::from("/usr/bin/env"));
+    args.push(OsString::from("-i"));
+    for (k, v) in env {
+        args.push(OsString::from(format!("{k}={v}")));
+    }
+    for c in &spec.command {
+        args.push(c.clone());
+    }
+
+    Ok(Compiled {
+        program: PathBuf::from("/usr/bin/sandbox-exec"),
+        args,
+        inherit: Vec::new(),
+        notes,
+        home_label: Some(home_label.to_string()),
+        clear_env: true,
+        cleanup,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::KeyDirs;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("boxpi-sb-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn test_spec(dir: &Path, home: HomeMode, net: Net, display: Display) -> Spec {
+        let host_home = dir.join("hosthome");
+        std::fs::create_dir_all(&host_home).unwrap();
+        let secret = host_home.join(".ssh");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("id_test"), "secret").unwrap();
+        let rw = dir.join("rw");
+        std::fs::create_dir_all(&rw).unwrap();
+        let exec = host_home.join(".bashrc");
+        std::fs::write(&exec, "x").unwrap();
+        let passthrough = host_home.join(".pi");
+        std::fs::create_dir_all(&passthrough).unwrap();
+        let narrow = passthrough.join("auth.json");
+        std::fs::write(&narrow, "cred").unwrap();
+
+        Spec {
+            profile: "agent".into(),
+            key: "test_key".into(),
+            home,
+            display,
+            dbus: Dbus::Off,
+            audio: Audio::Off,
+            input: Input::Off,
+            net,
+            seccomp: SeccompMode::Strict,
+            cache: crate::policy::CacheMode::Private,
+            userns: UsernsMode::Deny,
+            devices: vec![],
+            mask_read_dirs: vec![secret],
+            mask_read_files: vec![],
+            mask_exec_dirs: vec![],
+            mask_exec_files: vec![exec],
+            mask_exec_bins: vec![PathBuf::from("/usr/bin/sudo")],
+            passthrough: vec![passthrough],
+            ro: vec![],
+            shared_caches: vec![],
+            narrow: vec![narrow.clone()],
+            narrow_rebind: vec![narrow],
+            env_extra: vec![("BOXPI_TEST".into(), "1".into())],
+            rw: vec![rw],
+            host_home,
+            uid: 501,
+            mem_max: 0,
+            tasks_max: 0,
+            cpu_quota: 0,
+            tmpfs_size: 0,
+            fsize: 0,
+            nofile: 64,
+            command: vec!["/bin/echo".into(), "hi".into()],
+            cwd: dir.to_path_buf(),
+        }
+    }
+
+    fn test_dirs(dir: &Path) -> KeyDirs {
+        let root = dir.join("key");
+        let apphome = root.join("home");
+        std::fs::create_dir_all(&apphome).unwrap();
+        KeyDirs {
+            root: root.clone(),
+            upper: root.join("upper"),
+            work: root.join("work"),
+            apphome,
+            stub: root.join("stub"),
+        }
+    }
+
+    fn args_strings(c: &Compiled) -> Vec<String> {
+        c.args
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn profile_is_fail_closed_and_ordered() {
+        let d = scratch("profile");
+        let spec = test_spec(&d, HomeMode::OverlayPersist, Net::Off, Display::Off);
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        assert_eq!(c.program, Path::new("/usr/bin/sandbox-exec"));
+        assert_eq!(c.args[0], OsString::from("-p"));
+        let profile = c.args[1].to_string_lossy().to_string();
+
+        assert!(profile.contains("(deny default)"));
+        assert!(profile.contains("(allow file-read*)"));
+        assert!(profile.contains("(deny file-write*)"));
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("(deny file-read* (subpath \""));
+        assert!(profile.contains("(deny process-exec* (literal \"/usr/bin/sudo\"))"));
+        // The rw allow is followed by the mask denies (last match wins).
+        let rw_path = canonical(&spec.rw[0]);
+        let rw_pos = profile
+            .find(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                rw_path.display()
+            ))
+            .unwrap();
+        let mask_path = canonical(&spec.mask_read_dirs[0]);
+        let mask_pos = profile
+            .rfind(&format!(
+                "(deny file-read* (subpath \"{}\"))",
+                mask_path.display()
+            ))
+            .unwrap();
+        assert!(
+            rw_pos < mask_pos,
+            "masks must be re-asserted after rw grants"
+        );
+        // passthrough is allowed *before* the masks (mask wins, last-match-wins).
+        let pass_path = canonical(&spec.passthrough[0]);
+        let pass_pos = profile
+            .find(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                pass_path.display()
+            ))
+            .unwrap();
+        let first_mask_pos = profile.find("(deny file-read* (subpath \"").unwrap();
+        assert!(pass_pos < first_mask_pos, "passthrough must precede masks");
+        // Container sockets are denied at both the file and network layers.
+        let docker_sock = canonical(&spec.host_home).join(".docker/run/docker.sock");
+        assert!(profile.contains(&format!(
+            "(deny network-outbound (literal \"{}\"))",
+            docker_sock.display()
+        )));
+        // The narrow file is allowed back after the mask.
+        let narrow_path = canonical(&spec.narrow_rebind[0]);
+        let narrow_pos = profile
+            .rfind(&format!(
+                "(allow file-write* (literal \"{}\"))",
+                narrow_path.display()
+            ))
+            .unwrap();
+        assert!(narrow_pos > mask_pos);
+        // Environment is allowlisted, HOME is the private dir, host env is cleared.
+        assert!(c.clear_env);
+        let envs = args_strings(&c);
+        assert!(envs.contains(&format!("HOME={}", canonical(&dirs.apphome).display())));
+        assert!(envs.contains(&"BOXPI_INSIDE=1".to_string()));
+        assert!(envs.contains(&"BOXPI_TEST=1".to_string()));
+        // overlay-persist is mapped, never a writable real HOME
+        assert_eq!(c.home_label.as_deref(), Some("dir-persist"));
+        assert!(c
+            .notes
+            .iter()
+            .any(|n| n.contains("overlay-persist mapped to dir-persist")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn net_host_and_ro() {
+        let d = scratch("host");
+        let mut spec = test_spec(&d, HomeMode::Ro, Net::Host, Display::Off);
+        spec.mask_read_dirs.clear();
+        spec.rw.clear();
+        spec.passthrough.clear();
+        spec.narrow_rebind.clear();
+        spec.mask_exec_files.clear();
+        spec.mask_exec_bins.clear();
+        spec.command = vec!["/bin/true".into()];
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(profile.contains("(allow network-outbound (remote ip))"));
+        assert!(profile.contains("(allow network-inbound)"));
+        assert!(profile.contains("(allow network-bind)"));
+        assert!(!profile.contains("(allow network*)"));
+        // No home/tmp write grants at all; only /dev/null and /dev/tty.
+        assert!(!profile.contains(&format!(
+            "(allow file-write* (subpath \"{}\"))",
+            canonical(&spec.host_home).display()
+        )));
+        assert_eq!(c.home_label.as_deref(), Some("ro"));
+        let envs = args_strings(&c);
+        assert!(envs.contains(&format!("HOME={}", canonical(&spec.host_home).display())));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ephemeral_home_is_wiped() {
+        let d = scratch("ephemeral");
+        let spec = test_spec(&d, HomeMode::OverlayEphemeral, Net::Host, Display::Off);
+        let dirs = test_dirs(&d);
+        let stale = dirs.root.join("ephemeral-home").join("stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        assert_eq!(c.home_label.as_deref(), Some("ephemeral-home"));
+        assert!(!stale.exists());
+        assert!(dirs.root.join("ephemeral-home").is_dir());
+        assert!(c.notes.iter().any(|n| n.contains("overlay-ephemeral")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn grants_are_linked_into_private_home() {
+        let d = scratch("grants");
+        let mut spec = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Off);
+        let downloads = spec.host_home.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        spec.rw.push(downloads.clone());
+        let dirs = test_dirs(&d);
+        // A container-local ~/.pi from an earlier run must be preserved, not deleted.
+        let old = dirs.apphome.join(".pi/agent/old.txt");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "local").unwrap();
+
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let home = canonical(&dirs.apphome);
+        let pi_link = home.join(".pi");
+        assert!(std::fs::symlink_metadata(&pi_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_link(&pi_link).unwrap(),
+            canonical(&spec.passthrough[0])
+        );
+        assert!(home.join(".pi.boxpi-local/agent/old.txt").is_file());
+        let dl_link = home.join("Downloads");
+        assert!(std::fs::symlink_metadata(&dl_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(&dl_link).unwrap(), canonical(&downloads));
+
+        // narrow gets an explicit read+write literal allow even without passthrough.
+        let profile = c.args[1].to_string_lossy().to_string();
+        let narrow = canonical(&spec.narrow[0]);
+        assert!(profile.contains(&format!(
+            "(allow file-read* (literal \"{}\"))",
+            narrow.display()
+        )));
+        assert!(profile.contains(&format!(
+            "(allow file-write* (literal \"{}\"))",
+            narrow.display()
+        )));
+        // Exec-surface masks are mirrored inside the private HOME too.
+        let private_bashrc = home.join(".bashrc");
+        assert!(profile.contains(&format!(
+            "(deny file-write* (literal \"{}\"))",
+            private_bashrc.display()
+        )));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ro_and_rw_nesting_is_depth_ordered() {
+        let d = scratch("ro-order");
+        let mut spec = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Off);
+        let pi = spec.host_home.join(".pi");
+        let sessions = pi.join("agent/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        spec.passthrough.clear();
+        spec.ro.push(pi.clone());
+        spec.rw.push(sessions.clone());
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        let ro_pos = profile
+            .find(&format!("(deny file-write* (subpath \"{}\"))", canonical(&pi).display()))
+            .expect("ro deny");
+        let rw_pos = profile
+            .find(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                canonical(&sessions).display()
+            ))
+            .expect("nested rw allow");
+        assert!(ro_pos < rw_pos, "deeper rw must be emitted after ro parent");
+
+        // Reverse nesting: rw parent, ro child -> child deny wins.
+        let mut spec2 = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Off);
+        let extensions = pi.join("agent/extensions");
+        std::fs::create_dir_all(&extensions).unwrap();
+        spec2.passthrough.clear();
+        spec2.rw.push(pi.clone());
+        spec2.ro.push(extensions.clone());
+        let dirs2 = test_dirs(&d);
+        let dirs2 = KeyDirs { root: dirs2.root.join("2"), ..dirs2 };
+        let c = compile(&spec2, &dirs2, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        let rw_pos = profile
+            .find(&format!("(allow file-write* (subpath \"{}\"))", canonical(&pi).display()))
+            .expect("rw allow");
+        let ro_pos = profile
+            .find(&format!(
+                "(deny file-write* (subpath \"{}\"))",
+                canonical(&extensions).display()
+            ))
+            .expect("nested ro deny");
+        assert!(rw_pos < ro_pos, "deeper ro must be emitted after rw parent");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shared_caches_are_visible_writable_and_note_is_loud() {
+        let d = scratch("shared-cache");
+        let mut spec = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Off);
+        let pip = spec.host_home.join(".cache/pip");
+        std::fs::create_dir_all(&pip).unwrap();
+        spec.shared_caches = vec![pip.clone()];
+        spec.cache = crate::policy::CacheMode::Shared;
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        let pip = canonical(&pip);
+        assert!(profile.contains(&format!(
+            "(allow file-write* (subpath \"{}\"))",
+            pip.display()
+        )));
+        let link = canonical(&dirs.apphome).join(".cache/pip");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), pip);
+        assert!(spec
+            .notes()
+            .iter()
+            .any(|n| n.contains("shared package caches") && n.contains(".cache/pip")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn readonly_toolchain_links_do_not_clobber_private_files() {
+        let d = scratch("ro-links");
+        let spec = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Off);
+        std::fs::create_dir_all(spec.host_home.join(".rustup")).unwrap();
+        std::fs::write(spec.host_home.join(".gitconfig"), "[user]\n").unwrap();
+        let dirs = test_dirs(&d);
+        let existing = dirs.apphome.join(".gitconfig");
+        std::fs::write(&existing, "private\n").unwrap();
+        let _c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let home = canonical(&dirs.apphome);
+        assert!(std::fs::symlink_metadata(home.join(".rustup"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Existing private file is kept as-is, not replaced by a host symlink.
+        assert!(!std::fs::symlink_metadata(&existing)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "private\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dbus_portals_without_runtime_fails_closed() {
+        let d = scratch("portals");
+        let mut spec = test_spec(&d, HomeMode::DirPersist, Net::Off, Display::Off);
+        spec.dbus = Dbus::Portals;
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let envs = args_strings(&c);
+        assert!(!envs
+            .iter()
+            .any(|e| e.starts_with("DBUS_SESSION_BUS_ADDRESS=")));
+        assert!(c
+            .notes
+            .iter()
+            .any(|n| n.contains("dbus=portals is Linux-only")));
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(!profile.contains("allow network-outbound (literal \""));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn display_wayland_maps_to_windowserver_and_keeps_pasteboard_denied() {
+        let d = scratch("display");
+        let spec = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Wayland);
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(profile
+            .contains("(allow mach-lookup (global-name \"com.apple.windowserver.active\"))"));
+        assert!(profile.contains("(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))"));
+        let deny_pos = profile
+            .find("(deny mach-lookup (global-name \"com.apple.windowserver.active\"))")
+            .unwrap();
+        let allow_pos = profile
+            .find("(allow mach-lookup (global-name \"com.apple.windowserver.active\"))")
+            .unwrap();
+        assert!(deny_pos < allow_pos, "Seatbelt is last-match-wins");
+        assert!(c
+            .notes
+            .iter()
+            .any(|n| n.contains("maps to a macOS WindowServer connection")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gpu_grant_allows_metal_compiler_and_plain_profile_does_not() {
+        let d = scratch("metal");
+        let mut spec = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Off);
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(!profile.contains("com.apple.MTLCompilerService"));
+        assert!(!profile.contains("(allow iokit-open)"));
+
+        spec.devices = vec![Device::GpuRender];
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(profile.contains("(allow iokit-open)"));
+        assert!(profile
+            .contains("(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))"));
+        assert!(c.notes.iter().any(|n| n.contains("macOS GPU: IOKit")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

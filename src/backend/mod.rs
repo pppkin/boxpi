@@ -7,16 +7,41 @@ use std::path::PathBuf;
 
 use crate::policy::Spec;
 
+#[cfg(target_os = "linux")]
 pub mod bwrap;
+pub mod seatbelt;
+
+#[allow(unused_imports)]
+pub use seatbelt::SeatbeltBackend;
 
 pub struct Compiled {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     /// fds that must survive exec (already parked at a fixed number)
     pub inherit: Vec<File>,
+    /// Backend-specific differences/degradations that must be shown to the user
+    /// (fail-closed: never degrade silently).
+    pub notes: Vec<String>,
+    /// Actual home mode label when the backend mapped the policy intent to a
+    /// different mechanism (e.g. macOS overlay-persist -> dir-persist).
+    pub home_label: Option<String>,
+    /// Clear the inherited environment before exec (the seatbelt backend passes
+    /// its allowlisted environment explicitly through `/usr/bin/env -i`).
+    pub clear_env: bool,
+    /// Per-run scratch directories that must be removed after the child exits
+    /// (macOS has no tmpfs/unmount; ephemeral HOME is wiped on cleanup too).
+    pub cleanup: Vec<PathBuf>,
 }
 
 impl Compiled {
+    /// Remove per-run scratch dirs after the payload exits. Paths only ever come
+    /// from the backend's own key state directory.
+    pub fn cleanup(&self) {
+        for p in &self.cleanup {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+
     pub fn argv_strings(&self) -> Vec<String> {
         let mut v = vec![self.program.display().to_string()];
         v.extend(self.args.iter().map(|a| a.to_string_lossy().to_string()));
@@ -41,24 +66,17 @@ pub trait Backend {
     ) -> Result<Compiled, String>;
 }
 
-/// macOS Seatbelt backend is intentionally not implemented in v1; the trait and
-/// the mapping table live in docs/boundary.md §6.5/§12 so the intent stays portable.
-#[allow(dead_code)]
-pub struct SeatbeltBackend;
-
-impl Backend for SeatbeltBackend {
-    fn name(&self) -> &'static str {
-        "seatbelt"
-    }
-    fn compile(
-        &self,
-        _spec: &Spec,
-        _dirs: &crate::state::KeyDirs,
-        _rt: &Runtime,
-    ) -> Result<Compiled, String> {
-        Err(
-            "seatbelt backend is not implemented (macOS has no overlay/union mount; mapping: docs/boundary.md §6.5)"
-                .into(),
-        )
-    }
+/// The backend selected for the current target OS. Linux uses bubblewrap;
+/// macOS uses `sandbox-exec` / Seatbelt.
+#[cfg(target_os = "linux")]
+pub fn current() -> &'static dyn Backend {
+    &bwrap::BwrapBackend
 }
+
+#[cfg(target_os = "macos")]
+pub fn current() -> &'static dyn Backend {
+    &seatbelt::SeatbeltBackend
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("boxpi supports two backends: Linux (bubblewrap) and macOS (seatbelt)");

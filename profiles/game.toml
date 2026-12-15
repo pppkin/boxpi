@@ -5,6 +5,7 @@ audio = "full"
 input = "joystick"
 net = "host"
 seccomp = "std"
+cache = "private"
 devices = ["gpu", "snd"]
 mask_exec = "sudo"
 rw = [

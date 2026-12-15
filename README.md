@@ -1,11 +1,13 @@
 # boxpi
 
-**A policy compiler, launcher and self-tester for bubblewrap sandboxes.**
+**A policy compiler, launcher and self-tester for bubblewrap (Linux) and
+Seatbelt (macOS) sandboxes.**
 
-One profile file in, one `bwrap` command line out — plus everything a shell
-script around bwrap cannot do: a compiled seccomp filter, launch-time discovery
-(wayland socket name, controller nodes, dbus proxy socket), an overlay lease per
-app, and a probe suite that re-proves the boundary on your machine.
+One profile file in, one backend command line out — `bwrap` on Linux,
+`sandbox-exec` on macOS — plus everything a shell script around them cannot do:
+a compiled seccomp filter (Linux), launch-time discovery (wayland socket name,
+controller nodes, dbus proxy socket), an overlay lease per app, and a probe
+suite that re-proves the boundary on your machine.
 
 English | [中文](README.zh.md)
 
@@ -16,8 +18,9 @@ handing it your SSH keys, your session bus, your clipboard and your dotfiles.
 Containers solve that by demanding you package the program first. Hand-written
 bwrap wrappers solve it for one program and then rot.
 
-boxpi does not invent isolation: bubblewrap is the isolation. boxpi turns "which
-files may this program read, which may it write, what may it talk to" into a
+boxpi does not invent isolation: bubblewrap is the isolation on Linux, and
+`sandbox-exec` / Seatbelt is the isolation on macOS. boxpi turns "which files
+may this program read, which may it write, what may it talk to" into a
 reviewable data file, and makes every claim in it testable.
 
 The boundary itself — threat model, mask tables, accepted gaps — is
@@ -27,8 +30,9 @@ the document wins.
 ## Goals
 
 - **The host filesystem is never written**, except through explicit `rw` grants.
-- **Secrets are empty content** inside the box, not hidden paths — a masked
-  `~/.ssh` is a readable but empty directory.
+- **Secrets are hidden or empty** inside the box, not inherited — on Linux a
+  masked `~/.ssh` is a readable but empty directory; on macOS Seatbelt has no
+  overlay, so reads are denied with EPERM instead (boundary.md §6.5).
 - **Capabilities are enumerated**: no session bus, no container socket, no
   `sudo`, no `uinput`, no nested user namespaces unless the profile says so.
 - **Fail closed**: unknown keys in config, unknown flags on the command line,
@@ -86,15 +90,20 @@ boxpi run agent -- ./inference --ngl 99
 # Needs to draw a window? That also hands over the host clipboard (A3, measured).
 boxpi run agent-gui -- cargo run
 
-# Keep sessions shared with the host instead of hidden in the overlay
-boxpi run agent --passthrough ~/.pi -- pi
+# Keep pi's runtime state shared with the host while host config/extensions stay read-only
+boxpi run agent --app pi -- pi
 ```
 
 `boxpi probe <profile>` runs the sandbox twice: once for the boundary check
 batch, once with a GPU helper as the payload. The GPU check is not `vulkaninfo`
 — it dispatches a 4096-element compute shader and verifies the results, then
-builds an EGL surfaceless GL context, clears and reads back a pixel. That is how
-"the GPU silently fell back to llvmpipe" gets caught instead of shipped.
+builds an EGL surfaceless GL context, clears and reads back a pixel (on macOS it
+compiles a Metal kernel, dispatches it and renders/reads back an offscreen
+texture). MacOS additionally runs an AppKit window + own-view PNG screenshot
+helper: display profiles must connect to WindowServer and produce a PNG, while
+`display = "none"` profiles must fail closed. That is how "the GPU silently
+fell back to llvmpipe" or "display quietly disappeared" gets caught instead of
+shipped.
 
 ## Configuration
 
@@ -111,7 +120,8 @@ An `apps/<program>.toml` file is a **compatibility patch, not a profile**:
 |---|---|
 | `profile` | optional; "this patch was reviewed against that posture", refuses to run otherwise |
 | `passthrough` | real writable bind of a host directory, mounted **before** masks |
-| `rw` | ordinary writable grant, mounted **after** masks (data dirs) |
+| `ro` | read-only host view: reads come from the host, writes never reach it (Linux tmp-overlay / macOS symlink + deny) |
+| `rw` | ordinary writable grant (data dirs). Nested `ro`/`rw` paths are ordered by depth, so the more specific path wins |
 | `devices` | additional devices (add only) |
 | `env` | extra env vars (literals, `~/` expanded, never inherited) |
 | `narrow` + `reason` | app-scoped unmasking of a default secret mask: must name a file, must justify it, identity material is never unmaskable |
@@ -119,15 +129,24 @@ An `apps/<program>.toml` file is a **compatibility patch, not a profile**:
 ```toml
 # ~/.config/boxpi/apps/pi.toml
 profile     = "agent"
-passthrough = ["~/.pi"]                        # sessions shared with the host
+ro          = ["~/.pi", "~/.pi/agent/extensions", "~/.pi/agent/settings.json", "~/.pi/agent/AGENTS.md"]
+rw          = ["~/.pi/agent", "~/Projects"]     # runtime state; ro children still protected
 narrow      = ["~/.pi/agent/auth.json"]        # this app only
 reason      = "pi inside the box needs its own credentials to start a model"
-env         = { PI_CODING_AGENT_SESSION_DIR = "~/.pi/agent/sessions" }
-rw          = ["~/Projects"]
 ```
 
 `passthrough` is state sharing, not a security feature: the host and the box
-write the same directory. For untrusted programs use the overlay instead.
+write the same directory. Prefer `ro` + a narrow `rw` subdirectory for tools
+like pi: host extensions, settings and `AGENTS.md` stay read-only, while
+sessions/caches are shared. For untrusted programs use the overlay instead.
+
+Profiles also have `cache = "private" | "shared"` (default `private`).
+`shared` makes existing package-cache directories (`~/.cache/pip`, `~/.cache/uv`,
+`~/.cache/node-gyp`, `~/.npm/_cacache`, `~/.cargo/registry`, `~/.cargo/git`,
+`~/.bun/install/cache`, Homebrew/pnpm caches, …) writable and shared with the host
+(and linked into the private macOS HOME);
+`mask_read` still wins over a shared cache. `agent` and `agent-gui` use
+`shared`; `browser`, `productivity`, `game` and `untrusted` stay `private`.
 
 Note that `home = "overlay-persist"` means writes land in
 `~/.local/state/boxpi/<key>/upper`, which the host cannot see. `boxpi run`
@@ -150,24 +169,37 @@ depends on `systemd-oomd` (SIGTERM → 143) or the kernel OOM killer
 
 ## Requirements
 
-`bwrap` (bubblewrap), unprivileged user namespaces (kernel ≥ 6.10 recommended,
-so nested userns can be disabled), optionally `xdg-dbus-proxy` (`dbus =
-"portals"`) and `Xwayland` (`display = "wayland+x11"`). `boxpi doctor` marks
-each of them ok / MISSING.
+Linux: `bwrap` (bubblewrap), unprivileged user namespaces (kernel ≥ 6.10
+recommended, so nested userns can be disabled), optionally `xdg-dbus-proxy`
+(`dbus = "portals"`) and `Xwayland` (`display = "wayland+x11"`).
+
+macOS: the built-in `/usr/bin/sandbox-exec` (Seatbelt) and `/usr/bin/env`.
+macOS has no overlayfs, mount/pid/net namespaces, seccomp, Wayland/X11 or
+systemd cgroups, so `home = "overlay-persist"` maps to `dir-persist`, writes to
+masked/exec-surface paths fail with EPERM instead of vanishing, and resource
+limits are rlimit-only. `devices` GPU grants map to IOKit + Metal shader compiler
+access (compute/offscreen rendering works without a display); `display != none`
+maps to a WindowServer connection while the pasteboard stays denied and Screen
+Recording remains gated by TCC. Every mapping is printed in the launch summary
+and reported by `boxpi probe`.
+
+`boxpi doctor` marks each dependency ok / MISSING (and Linux-only capabilities
+as INFO on macOS).
 
 ## Development
 
 ```bash
 cargo build
-cargo test                 # policy parsing + seccomp program shape
+cargo test                 # policy parsing + seatbelt profile shape (+ seccomp on Linux)
 ./target/debug/boxpi doctor
 ./target/debug/boxpi probe agent
 ```
 
 ```
 src/policy.rs          profiles / mask tables / resolution (the data layer)
-src/backend/bwrap.rs   Spec -> argv (mount order = boundary.md I4)
-src/seccomp.rs         hand-written cBPF, no libseccomp dependency
+src/backend/bwrap.rs   Spec -> argv (mount order = boundary.md I4)        [Linux]
+src/backend/seatbelt.rs Spec -> SBPL profile + sandbox-exec argv          [macOS]
+src/seccomp.rs         hand-written cBPF, no libseccomp dependency        [Linux]
 src/portals.rs         xdg-dbus-proxy interface allowlist
 src/probe.rs           boundary self-test (host half + in-box half)
 src/state.rs           overlay lease (flock) / du / forget / audit log
@@ -177,8 +209,13 @@ src/doctor.rs          dependency and capability probe
 
 ## Status and gaps
 
-- The `seatbelt` (macOS) backend is a trait and a mapping table only; macOS has
-  no overlayfs (boundary.md §6.5).
+- The `seatbelt` (macOS) backend is implemented (`sandbox-exec -p` SBPL).
+  macOS has no overlayfs: `overlay-persist` maps to `dir-persist` and
+  `overlay-ephemeral` to a fresh private HOME wiped at launch; real `$HOME` is
+  never made writable. Masked paths fail reads with EPERM (not empty content),
+  exec-surface writes fail with EPERM, Wayland/X11/dbus-portals/seccomp/userns
+  are Linux-only and grant nothing on macOS (each prints a note). Container
+  sockets are denied at both the file and Unix-socket network layers.
 - `dbus = "portals"` allows FileChooser/OpenURI/Settings/Notification/Inhibit/
   ProxyResolver/Request. ScreenCast, RemoteDesktop, InputCapture, Location and
   Camera are never allowed.
@@ -188,3 +225,20 @@ src/doctor.rs          dependency and capability probe
 - 32-bit (multilib) payloads are not covered by the seccomp filter under
   `std`, and are killed under `strict`.
 - `boxpi learn` (deriving `apps/*.toml` from a trace) is not implemented.
+- On macOS's private HOME, explicit `passthrough`/`ro`/`rw`/`narrow` grants
+  under `$HOME` (including profile `cache = "shared"` package caches) are
+  symlinked into the private HOME so `$HOME/.pi` keeps Linux semantics;
+  pre-existing container-local entries are renamed `<name>.boxpi-local` instead
+  of deleted. `ro` symlinks read the host but writes never reach it.
+- macOS GPU/display support is verified end-to-end: Metal compute + offscreen
+  render (gated by `devices` GPU, denied in `untrusted`), AppKit window +
+  own-view screenshot for display profiles, fail-closed WindowServer for
+  `display = "none"`. Pasteboard remains unreachable even with a display;
+  global desktop capture (`screencapture`) still needs TCC Screen Recording and
+  is never granted by boxpi. LaunchServices (`open` / `launchservicesd`) stays
+  denied so in-box code cannot ask the host to launch unsandboxed apps; apps
+  that require it (e.g. Firefox headless) fail closed on macOS.
+- macOS Seatbelt has no cgroup/memory limits: `mem_max`/`tasks_max`/`cpu_quota`
+  and `tmpfs_size` are Linux-only and print a note; `fsize`/`nofile`/`core`
+  rlimits still apply. With `net = "host"`, host localhost services are
+  reachable (same A5 as Linux); use `net = "none"` for untrusted programs.

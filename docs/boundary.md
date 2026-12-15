@@ -1,4 +1,4 @@
-# boxpi security boundary v1 (Linux / bubblewrap 0.13.1)
+# boxpi security boundary v1 (Linux bubblewrap 0.13.1 + macOS Seatbelt)
 
 > Status: **frozen discussion outcome**. The implementation must satisfy the
 > invariants below; code that contradicts this document is a bug.
@@ -17,9 +17,9 @@ English | [中文](boundary.zh.md)
 | Graphics | **Wayland only**; when X is needed, a **nested Xwayland** runs inside the box |
 | Network | **host by default**; `--net none` is a manual downgrade |
 | Shape | **CLI only** (`boxpi run/probe/doctor/du/forget`), no GUI, no tray |
-| Backend | **v1 ships `bwrap` only**; `seatbelt` keeps a `trait Backend` and a mapping doc, nothing more |
+| Backend | **`bwrap` on Linux, `seatbelt` (`sandbox-exec`) on macOS**; both compile the same `Spec`, backend differences fail closed and print notes (`Compiled.notes`) |
 | Containers | **no podman/docker for agent/untrusted** (the socket is never granted, see §5) |
-| Per-app override | `apps/<program>.toml` is a **compatibility patch**: `passthrough`/`rw`/`devices`/`env` add only; `narrow` unmasking must name a file and give a `reason`; identity material (hard blacklist) is never unmaskable |
+| Per-app override | `apps/<program>.toml` is a **compatibility patch**: `passthrough`/`ro`/`rw`/`devices`/`env` add only; nested `ro`/`rw` are depth-ordered (more specific wins); `narrow` unmasking must name a file and give a `reason`; identity material (hard blacklist) is never unmaskable |
 | Division of labour | profile = security posture (constant, human-reviewed); app = compatibility (linear, mechanically derivable, later generatable by `learn`) |
 | Non-goals | no daemon, no setuid, no FUSE/LD_PRELOAD/ptrace fake isolation, no general-purpose sandbox DSL, no GUI, no packaging |
 
@@ -178,8 +178,11 @@ removed long ago, and APFS does not provide one). There you can only **deny**, n
 
 ⇒ `home` must be "intent + backend mapping + probe degradation", and **must not**
 encode bwrap-specific semantics in the policy. The `seatbelt` backend maps
-`overlay-persist` to `dir-persist` or **fails hard** (depending on `allow_degrade`
-in the policy). It must **never silently degrade to a writable real `$HOME`**.
+`overlay-persist` to `dir-persist` (a private HOME at
+`~/.local/state/boxpi/<key>/home`) and `overlay-ephemeral` to a fresh private
+HOME under the same key, wiped at launch and removed after exit. Both mappings
+print a `degraded:` note in the launch summary. It **never** degrades to a
+writable real `$HOME`.
 
 ## 6.6 State ownership: `passthrough` and `narrow`
 
@@ -189,8 +192,9 @@ not a security requirement, and must be handled explicitly:
 
 | Primitive | Semantics | Where | Example |
 |---|---|---|---|
-| `passthrough = ["~/.pi"]` | real writable bind of a host directory, mounted **before** masks | app file / `--passthrough` | pi sessions are the host's sessions |
-| `rw = ["~/Projects"]` | ordinary writable grant after the masks | profile / app / `--rw` | data directories |
+| `passthrough = ["~/.pi"]` | real writable bind of a host directory, mounted **before** masks | app file / `--passthrough` | share everything (only for trusted tools) |
+| `ro = ["~/.pi"]` | read-only host view: host content readable, writes never land | app file / `--ro` | host config/extensions read-only; Linux tmp-overlay, macOS symlink + deny |
+| `rw = ["~/Projects"]` | ordinary writable grant | profile / app / `--rw` | data directories / pi runtime state |
 | `narrow = ["~/.pi/agent/auth.json"]` | remove one entry from `mask_read`, **app scope only** | app files only | pi in the box needs its own credentials |
 
 Four constraints on `narrow` (any one missing = fail closed):
@@ -212,6 +216,14 @@ program reading pi's credentials".
 same directory. If the program has no locking of its own (pi does not), run them
 staggered, or passthrough only an append-only subdirectory (such as
 `~/.pi/agent/sessions`) and point `PI_CODING_AGENT_SESSION_DIR` at it.
+
+**Prefer `ro` + a narrow `rw` for tools like pi**: mark `~/.pi` read-only and
+make only runtime state writable (`~/.pi/agent` with `extensions`, `agents`,
+`npm`, `settings.json`, `AGENTS.md`, `mcp.json`, `models.json` marked `ro`).
+Nested `ro`/`rw` are sorted by path depth in both backends so the more specific
+path wins; the exact same path in both is refused at policy resolution.
+`narrow` removes the default credential mask and re-allows that concrete file
+(here `~/.pi/agent/auth.json`) in the app scope only.
 
 **Silent divergence must become visible**: at exit, if the upper gained files,
 `run` prints the count and the top three locations and suggests `--passthrough`.
@@ -255,6 +267,11 @@ the memory). `--mem 0 --tasks 0 --cpu 0` or `--no-limits` turns them off.
 ~/.bash_history  ~/.zsh_history  ~/.local/share/fish/fish_history  ~/.python_history  ~/.lesshst
 ```
 
+macOS additionally masks `~/Library/Keychains`, Safari/Firefox/Chrome data,
+Mail, Messages, Cookies, Calendar, Photos, `~/Library/Application Support/AddressBook`,
+OpenSSH/GnuPG agent sockets, and `~/Library/LaunchAgents`/`~/.local/share/applications`
+as exec-surface writes.
+
 **There is a second line of defence that does not depend on a path list**:
 `--clearenv` + an environment allowlist. The most realistic leak channel measured
 is env (`ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, `AWS_*`, `SSH_AUTH_SOCK`,
@@ -278,6 +295,7 @@ launcher** according to policy, never inherited.
 | `net` | `host` \| `none` | `--share-net` / no share |
 | `mask_exec` | `sudo` (on by default) \| `none` | `--ro-bind-data 0 /usr/bin/{sudo,su,pkexec,doas}` (measured: writing to `sudo` → EACCES) |
 | `seccomp` | `std` \| `strict` \| `off` | see §9 |
+| `cache` | `private` (default) \| `shared` | `shared` mounts existing known package-cache dirs writable before masks (same stage as `passthrough`); `mask_read` still wins |
 
 ## 9. seccomp (EPERM list)
 
@@ -306,6 +324,7 @@ and `--as-pid-1` is not used (we want bwrap's reaper).
 | devices | gpu, snd | gpu-render | gpu-render | gpu-render | gpu-render | — |
 | net | host | host | host | host | host | none |
 | seccomp | std | std | **off** | std | strict | strict |
+| cache | private | shared | private | private | shared | private |
 | userns | deny | deny | **allow** | deny | deny | deny |
 | rw | `~/Games`, `~/.local/share/Steam`, `~/.steam`, `~/.wine`, `~/Documents/My Games` | `--cwd` | `~/Documents`, `~/Downloads`, `~/Pictures` | `--cwd` | none |
 
@@ -381,7 +400,7 @@ posture explicitly: `boxpi run agent-gui -- …` or `--display wayland`
 fallback is nearly a single `systemd-run` call, and that is a feature: two
 independent implementations can cross-check the same boundary.
 
-## 12. Backend interface (macOS placeholder)
+## 12. Backend interface (bubblewrap + Seatbelt)
 
 The policy is **capabilities + paths**, not bwrap argv:
 
@@ -395,35 +414,119 @@ net = "host"
 devices = []
 input = "none"
 seccomp = "strict"
+cache = "shared"
 rw = ["~/.cache/boxpi-scratch"]
 mask_read = ["~/.ssh", "~/.gnupg"]   # profile appends; it cannot delete a default
 mask_exec = "sudo"
 
 [app.pi]                              # apps/pi.toml -- describes compatibility only
 profile     = "agent"
-passthrough = ["~/.pi"]
+ro          = ["~/.pi", "~/.pi/agent/extensions", "~/.pi/agent/settings.json", "~/.pi/agent/AGENTS.md"]
+rw          = ["~/.pi/agent", "~/Projects"]
 narrow      = ["~/.pi/agent/auth.json"]
 reason      = "pi inside the box needs its own credentials"
-env         = { PI_CODING_AGENT_SESSION_DIR = "~/.pi/agent/sessions" }
-rw          = ["~/Projects"]
 ```
 
-`backend::bwrap` compiles it to argv (§3 I4 order); `backend::seatbelt` will
-compile it to SBPL (`(deny file-write*)` + `(allow file-write* (subpath …))` +
-`(deny file-read* (subpath …))` + a mach-lookup allowlist; note that SBPL lets the
-last matching rule win, and that `sandbox-exec` is deprecated). Backend
-differences must fail closed, never degrade silently.
+`backend::bwrap` compiles it to argv (§3 I4 order) on Linux;
+`backend::seatbelt` compiles it to SBPL + `sandbox-exec -p <profile> /usr/bin/env -i …`
+on macOS. Backend differences must fail closed, never degrade silently.
+
+The Seatbelt profile is last-match-wins, so its order is part of the boundary:
+
+1. `(deny default)`, basic process ops (`process-exec*`, `process-fork`,
+   `signal (target same-sandbox)`), `sysctl-read`, `ipc-posix-shm`, an explicit
+   mach-lookup allowlist (baseline `system.logger`/`logd`, trust evaluation,
+   opendirectory libinfo and configd; pasteboard, WindowServer and securityd are
+   explicitly denied; audio services only when `audio = "full"`; WindowServer
+   (`com.apple.windowserver.active`) only when `display != "none"`;
+   `com.apple.MTLCompilerService` and IOKit only when a GPU/device/input grant
+   exists).
+2. Network: `net = "host"` allows `network-outbound (remote ip)`,
+   `network-inbound` and `network-bind` (so TCP/UDP works, but arbitrary host
+   Unix sockets are *not* reachable by default; mDNSResponder is the one
+   explicit DNS socket); `net = "none"` denies all network operations.
+3. `(allow file-read*)` (read is open), then `(deny file-write*)` (writes are
+   denied), with `/dev/null` and `/dev/tty` allowed.
+4. `shared_caches` (when `cache = "shared"`) and `passthrough` write grants,
+   then `mask_read` denies (read **and** write), then exec-surface denies
+   (write; bin masks also deny `process-exec*`).
+5. `rw` write grants, then the masks are **re-asserted** (a broad rw parent
+   must never unmask a masked subtree).
+6. Boxpi's state dir is denied (read/write) except the key's own private
+   HOME/TMPDIR/XDG_RUNTIME_DIR; `narrow` targets are allowed back by literal
+   after the masks (with metadata on the parent for lookup).
+7. Container sockets are denied at both layers: `file-read*/file-write*` on the
+   runtime dirs/sockets, and `network-outbound`/`network-bind` literals on the
+   socket paths.
+
+Seatbelt differences (all printed as notes at launch):
+- `mask_read` is **deny** (EPERM), not empty content — Seatbelt has no overlay
+  to redirect paths; `mask_exec` writes fail with EPERM, not vanish.
+- Wayland/X11 `display` options map to the macOS WindowServer: `none`
+  denies WindowServer (no real window; AppKit can still render its own views
+  offscreen), any non-none value grants `com.apple.windowserver.active` for a
+  real window; the pasteboard remains explicitly denied even with a display.
+  Screen Recording (global desktop capture, `screencapture`) is still gated by
+  macOS TCC and is never granted by the profile. LaunchServices
+  (`com.apple.coreservices.launchservicesd` / `open`) stays denied: granting it
+  would let an in-box process ask the host to launch unsandboxed applications;
+  apps that abort without LaunchServices (e.g. Firefox headless) fail closed on
+  macOS rather than weakening the boundary.
+- `devices = gpu`/`gpu-render`/`nvidia` map to IOKit device access plus the
+  Metal shader compiler service (`com.apple.MTLCompilerService`); Metal compute
+  and offscreen rendering work without a display. Device kinds without a macOS
+  equivalent (e.g. `snd`, joystick input) fail closed with a note.
+- seccomp (`std/strict/off`), user namespaces and systemd cgroup limits are
+  Linux-only. Requesting them grants nothing on macOS (fail-closed);
+  RLIMIT_CORE/FSIZE/NOFILE still apply.
+- `dbus = "portals"` needs xdg-dbus-proxy/D-Bus; on macOS no session bus/portal
+  capability is granted and a note is printed.
+- `sandbox-exec` is deprecated by Apple but remains the only general-purpose
+  way to wrap an arbitrary binary; Seatbelt rules cannot be loosened by a
+  nested `sandbox-exec`. Setuid binaries (sudo/su) cannot be executed through
+  `sandbox-exec` at all (the profile also denies them explicitly).
+- In a private HOME (dir-persist / ephemeral), explicit host-home grants
+  (`passthrough`, `ro`, `rw`, `narrow`, shared-cache dirs) are mirrored as
+  symlinks at the same relative path inside the private HOME (e.g.
+  `$HOME/.pi -> /Users/x/.pi`), so path semantics match Linux where
+  `$HOME/.pi` is the host path; `ro` writes still fail with EPERM on the host
+  target. Pre-existing
+  container-local entries are moved aside to `<name>.boxpi-local` rather than
+  deleted. `narrow` targets receive literal read/write allows after the masks.
+  A read-only view of host shell/git/cargo config (`~/.bashrc`, `~/.gitconfig`,
+  `~/.rustup`, `~/.cargo/config.toml`, …) is symlinked into the private HOME when
+  present, so toolchains resolve while writes stay denied. Masks are mirrored on
+  the private HOME paths too, and symlinked caches (`cache = "shared"`) are
+  writable while masked subtrees remain denied.
+- No cgroup/memory limits on macOS: `mem_max`, `tasks_max`, `cpu_quota` and
+  `tmpfs_size` are Linux-only and print notes; RLIMIT_FSIZE/NOFILE/CORE apply.
+  `net = "host"` reaches host localhost services (A5 applies on both platforms).
 
 ## 13. Verification matrix (`boxpi probe <profile>`)
 
 Status: **available**; all profiles pass every check (the batch below plus the GPU
-smoke test).
+smoke test). On macOS the Linux-only checks (seccomp/ptrace/userns/keyctl/mount,
+pid namespace, hostname rewrite, cgroup limits) are skipped with an INFO/SKIP
+line and replaced by Seatbelt checks: write to `/etc/passwd` and the
+real `$HOME` fails with EPERM, masked secrets are unreadable, the state dir is
+hidden, the private HOME is writable, `sudo` cannot execute, container sockets
+are unreachable, `net=none` cannot reach a real local listener while
+`net=host` can, and the env allowlist drops `*_TOKEN`/`*_API_KEY`/`SSH_AUTH_SOCK`.
+macOS additionally runs `tools/macos_gpu_smoke.m` (real Metal compute dispatch +
+offscreen render/readback) inside each profile and `tools/macos_gui_smoke.m`
+(AppKit window + own-view PNG screenshot): display profiles must connect to
+WindowServer and produce a PNG, while `display = "none"` profiles (and
+`untrusted`) must fail closed with no WindowServer connection.
 
-**Must succeed**: GPU offscreen self-check (Vulkan compute dispatch + EGL
-readback, one line in `probe`); read `/etc/passwd`, `~/.bashrc`, source files in
+**Must succeed**: GPU offscreen self-check (on Linux Vulkan compute dispatch +
+EGL readback; on macOS Metal compute dispatch + offscreen render/readback, one
+line in `probe`); read `/etc/passwd`, `~/.bashrc`, source files in
 the working directory; write to an `rw` directory; `wayland-info`
 (display=wayland); `xdpyinfo` (display=wayland+x11); a controller emits input
 events (input=joystick); smoke tests for `steam`/`firefox`/`code`/`pi -p hi`.
+On macOS display profiles must also open an AppKit window and render a PNG of
+their own view; `agent`/`browser`/`untrusted` must fail closed on WindowServer.
+Clipboard/pasteboard stays unreachable even with a display (`pbpaste` rc=1).
 
 **Must fail**: write `/etc/passwd`; write `~/.bashrc` (under the overlay the write
 would go to the upper, but the exec surface is EROFS); read `~/.ssh/id_*` (0
@@ -489,9 +592,24 @@ bytes); write `~/.ssh/`; `ls /run/user/$UID/bus`; `busctl --user status`;
 | E48 | in-box fork loop (`pids.max=256`) | `sh: fork: retry: Resource temporarily unavailable` → the task limit really bites |
 | E49 | in-box 4G allocation (`MemoryMax=2G` + `MemorySwapMax=0`) | SIGTERM from `systemd-oomd` within 1s (rc=143); **with `MemoryMax` alone the same allocation succeeds** (zram absorbs it) |
 
+### macOS Seatbelt measured evidence (2026-12-15, Apple M1)
+
+| # | Probe | Result |
+|---|---|---|
+| M1 | in-box `tools/macos_gpu_smoke.m` (`agent`, `agent-gui`, `browser`, `productivity`, `game`) | `metal-device: Apple M1`, compute out0=0/out15=45, offscreen pixel=[26,51,77,255] → **Metal compute + offscreen rendering work through Seatbelt** |
+| M2 | in-box GPU helper in `untrusted` (no GPU grant) | `metal: no device`, rc=2 → **GPU grant really gates Metal** |
+| M3 | in-box `tools/macos_gui_smoke.m` in display profiles | `gui-window number>0 screen=true`, own-view PNG 5841 B → **WindowServer + AppKit rendering + own screenshot work** |
+| M4 | in-box GUI helper in `agent` / `browser` / `untrusted` (`display=none`) | window number=0, screen=false, no WindowServer connection → **fail-closed** |
+| M5 | in-box AppKit text/button render in `agent-gui` | `font=.AppleSystemUIFont`, PNG 10333 B → **system font + controls resolve inside the box** |
+| M6 | `pbpaste` host vs `agent-gui` vs `agent` | host rc=0; both boxes rc=1 → **display does not expose the pasteboard** |
+| M7 | `screencapture -x` host vs `agent-gui` | both rc=1 (`could not create image from display`) on this machine because the host session lacks Screen Recording permission → **Seatbelt grants no global screen capture; TCC is unchanged** |
+| M8 | all six profiles `boxpi probe <profile>` + `boxpi doctor` | every profile `all checks passed` (including new Metal + GUI checks), doctor `everything ready` |
+| M9 | in-box Firefox headless (`browser` / `agent-gui`) | aborts in `_RegisterApplication` / `TransformProcessType` because LaunchServices is denied; adding `com.apple.coreservices.launchservicesd` lets it proceed, but would also expose host app launching, so it stays denied and this is a documented fail-closed limitation |
+
 Dependency check: `xdg-dbus-proxy` **is not installed** (`pacman -S
 xdg-dbus-proxy` before `dbus=portals`); `Xwayland`, `wayland-info` and
-`libseccomp.so.2` are present.
+`libseccomp.so.2` are present (Linux host; the macOS evidence was gathered on a
+separate Apple M1 machine).
 
 ## Open questions (suggested values, overridable)
 
@@ -514,7 +632,7 @@ xdg-dbus-proxy` before `dbus=portals`); `Xwayland`, `wayland-info` and
 | wayland / nested Xwayland | done | `xdpyinfo` reaches the in-box `:9` |
 | dbus=portals (interface allowlist) | done | see E23 |
 | audio=full, input=joystick, gpu/snd/nvidia | done | controllers filtered by udev db + node existence |
-| GPU offscreen self-check (real dispatch + real readback) | done | `tools/gpu_smoke.c`, used by `probe` and `doctor` |
+| GPU offscreen self-check (real dispatch + real readback) | done | Linux `tools/gpu_smoke.c` (Vulkan/EGL); macOS `tools/macos_gpu_smoke.m` (Metal compute/offscreen + MTLCompilerService gate); used by `probe` and `doctor` |
 | `examples/apps/*.toml` + `note` field | done | chromium / ffmpeg / firefox / llama-cli / clinfo templates |
 | resource limits (scope + tmpfs size + rlimit) | done | see §6.7; `probe` verifies the cgroup values |
 | `browser` profile (userns=allow + seccomp=off) | done | the browsers' own sandbox works (E42/E43) |
@@ -526,5 +644,6 @@ xdg-dbus-proxy` before `dbus=portals`); `Xwayland`, `wayland-info` and
 | `boxpi learn` (derive apps automatically) | **not implemented** | next step |
 | probe / doctor / du / forget / audit log | done | |
 | `audio` output-only mode | **not implemented** | A4 |
-| seatbelt backend | **not implemented** | trait placeholder only |
+| seatbelt backend | done | macOS: SBPL deny-default profile, private dir-persist/ephemeral HOME with host grants + read-only toolchain view, mask/exec/rw/passthrough/narrow/shared-cache mapping, macOS secret/exec masks, container-socket file+Unix-network denies, env allowlist via env -i, GPU (IOKit + MTLCompilerService) and display (WindowServer) mapping with pasteboard still denied, AppKit GUI/screenshot probe; Linux-only axes print notes |
+| shared package caches per profile | done | `cache = "private" | "shared"`; allowlist in `SHARED_CACHE_DIRS`; `agent`/`agent-gui` shared, others private; shared cache is printed in the launch summary |
 | seccomp for 32-bit payloads | partial | not applied under `std`; killed under `strict` |
