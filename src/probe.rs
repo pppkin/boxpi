@@ -166,6 +166,8 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     for n in &compiled.notes {
         println!("note: {n}");
     }
+    #[cfg(target_os = "macos")]
+    let _fg = crate::SavedForeground::save();
     let mut cmd = std::process::Command::new(&compiled.program);
     if compiled.clear_env {
         cmd.env_clear();
@@ -240,6 +242,8 @@ fn gpu_smoke_once(
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
     let _lock = state::lock(&spec.key)?;
     let (compiled, _guard) = crate::compile_with_runtime(&spec, &dirs)?;
+    #[cfg(target_os = "macos")]
+    let _fg = crate::SavedForeground::save();
     let mut cmd = std::process::Command::new(&compiled.program);
     if compiled.clear_env {
         cmd.env_clear();
@@ -613,6 +617,8 @@ fn macos_gui_once(
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
     let _lock = state::lock(&spec.key)?;
     let (compiled, _guard) = crate::compile_with_runtime(&spec, &dirs)?;
+    #[cfg(target_os = "macos")]
+    let _fg = crate::SavedForeground::save();
     let mut cmd = std::process::Command::new(&compiled.program);
     if compiled.clear_env {
         cmd.env_clear();

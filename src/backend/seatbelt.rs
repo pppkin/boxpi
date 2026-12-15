@@ -58,6 +58,47 @@ fn darwin_user_temp_dir() -> Option<PathBuf> {
     Some(PathBuf::from(s))
 }
 
+/// Terminal device paths inherited through the launcher's stdio (0/1/2).
+/// `ttyname_r` returns the `/dev/ttysNNN`-style path the app's stdin/stdout
+/// actually points at; `/dev/tty` is a separate open path and is handled
+/// separately in `emit_tty_ioctl_rules`.
+#[cfg(target_os = "macos")]
+fn stdio_tty_devices() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for fd in 0..=2 {
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        let rc = unsafe {
+            libc::ttyname_r(fd, buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+        };
+        if rc != 0 {
+            continue;
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            if !s.is_empty() {
+                out.push(PathBuf::from(s));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Terminal ioctl grant. `tcsetattr`/`tcgetattr`/`TIOCGWINSZ` (node's
+/// `stdin.setRawMode`, readline, ncurses) are governed by the `file-ioctl`
+/// operation, which `(deny default)` blocks even though `/dev/tty` is
+/// writable -- TUI apps die with `setRawMode EPERM`. Grant `file-ioctl` only
+/// on the launch session's own terminal devices, never on all of `/dev`.
+/// `/dev/tty` covers apps that open the controlling terminal by path; the
+/// inherited tty device covers ioctl on the already-open stdin/stdout fd.
+fn emit_tty_ioctl_rules(dst: &mut String, ttys: &[PathBuf]) {
+    rule(dst, "allow file-ioctl", "literal", Path::new("/dev/tty"));
+    for dev in ttys {
+        rule(dst, "allow file-ioctl", "literal", dev);
+    }
+}
+
 fn sbpl_str(p: &Path) -> String {
     let s = p.to_string_lossy();
     let mut out = String::with_capacity(s.len() + 2);
@@ -721,6 +762,13 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     for dev in ["/dev/null", "/dev/tty"] {
         rule(&mut p, "allow file-write*", "literal", Path::new(dev));
     }
+    // Raw mode / terminal size: ioctl is denied by `(deny default)`; allow it
+    // only on this session's tty devices so TUI apps don't fail with EPERM.
+    p.push_str("; terminal raw mode + window size: ioctl only on this session's tty\n");
+    let mut ttys: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    ttys.extend(stdio_tty_devices());
+    emit_tty_ioctl_rules(&mut p, &ttys);
     if spec.net == Net::Host {
         // macOS resolves DNS through mDNSResponder's Unix socket; it is the one
         // host Unix socket a host-network box always needs.
@@ -1109,6 +1157,37 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.contains("overlay-persist mapped to dir-persist")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tty_ioctl_is_scoped_to_terminal_devices() {
+        let d = scratch("tty");
+        let mut spec = test_spec(&d, HomeMode::Ro, Net::Off, Display::Off);
+        spec.mask_read_dirs.clear();
+        spec.rw.clear();
+        spec.passthrough.clear();
+        spec.narrow_rebind.clear();
+        spec.mask_exec_files.clear();
+        spec.mask_exec_bins.clear();
+        spec.command = vec!["/bin/true".into()];
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        // node setRawMode / readline / ncurses need ioctl on the session tty,
+        // which `(deny default)` otherwise blocks (setRawMode EPERM).
+        assert!(profile.contains("(allow file-ioctl (literal \"/dev/tty\"))"));
+        // Never a blanket ioctl grant over all of /dev.
+        assert!(!profile.contains("(allow file-ioctl)\n"));
+        assert!(!profile.contains("(allow file-ioctl (subpath \"/dev"));
+        // The inheritable tty device itself is granted (helper-level check so
+        // it does not depend on whether `cargo test` has a controlling tty).
+        let mut rules = String::new();
+        emit_tty_ioctl_rules(&mut rules, &[PathBuf::from("/dev/ttys042")]);
+        assert!(rules.contains("(allow file-ioctl (literal \"/dev/tty\"))"));
+        assert!(rules.contains("(allow file-ioctl (literal \"/dev/ttys042\"))"));
+        // Deny-default stays first; the ioctl allow never precedes it.
+        assert!(profile.find("(deny default)").unwrap() < profile.find("(allow file-ioctl").unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 

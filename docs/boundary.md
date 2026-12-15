@@ -536,7 +536,11 @@ The Seatbelt profile is last-match-wins, so its order is part of the boundary:
    Unix sockets are *not* reachable by default; mDNSResponder is the one
    explicit DNS socket); `net = "none"` denies all network operations.
 3. `(allow file-read*)` (read is open), then `(deny file-write*)` (writes are
-   denied), with `/dev/null` and `/dev/tty` allowed.
+   denied), with `/dev/null` and `/dev/tty` allowed. `file-ioctl` (terminal
+   raw mode / window size: node `setRawMode`, readline, ncurses) is granted
+   only on `/dev/tty` and the launch session's own tty device(s) from
+   `ttyname_r(0..2)` -- never on all of `/dev`. Without it `(deny default)`
+   makes every TUI die with `setRawMode EPERM`.
 4. Host grants (`passthrough`, `shared_caches`, `ro`, `rw`) sorted
    broad-to-narrow (more specific wins), then `mask_read` denies (read **and**
    write), then exec-surface denies (write; bin masks also deny

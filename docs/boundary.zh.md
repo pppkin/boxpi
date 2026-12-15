@@ -443,7 +443,10 @@ Seatbelt 规则是后匹配者胜，所以顺序本身属于边界：
    `network-bind`（TCP/UDP 可用，但任意宿主 Unix socket 默认不可达；mDNSResponder
    是唯一显式放行的 DNS socket）；`net = "none"` 拒绝全部网络操作。
 3. `(allow file-read*)`（默认可读），然后 `(deny file-write*)`（默认禁写），只放
-   `/dev/null` 与 `/dev/tty`。
+   `/dev/null` 与 `/dev/tty`。`file-ioctl`（终端 raw mode / 窗口大小：node
+   `setRawMode`、readline、ncurses）只放给 `/dev/tty` 和本次启动会话自己的 tty
+   设备（`ttyname_r(0..2)`），绝不放整个 `/dev`。否则 `(deny default)` 会让所有
+   TUI 以 `setRawMode EPERM` 失败。
 4. 宿主授权（`passthrough`、`shared_caches`、`ro`、`rw`）按由宽到窄排序（更具体者
    生效），然后 `mask_read` 拒绝（读**和**写），然后执行面拒绝（写；二进制掩蔽还拒绝
    `process-exec*`）。所以掩蔽永远压过所有宽授权。

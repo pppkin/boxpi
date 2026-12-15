@@ -466,6 +466,51 @@ pub fn compile_with_runtime(
     Ok((compiled, guard))
 }
 
+/// True foreground terminal fd for this process, if any: an fd whose
+/// controlling terminal currently has *our* process group in front. Used to
+/// decide whether the sandbox child should inherit the terminal foreground.
+#[cfg(target_os = "macos")]
+pub fn tty_foreground_fd() -> Option<i32> {
+    let me = unsafe { libc::getpgrp() };
+    for fd in 0..=2 {
+        let pg = unsafe { libc::tcgetpgrp(fd) };
+        if pg > 0 && pg == me {
+            return Some(fd);
+        }
+    }
+    None
+}
+
+/// Restores boxpi's process group as the terminal foreground group when the
+/// payload exits. On macOS the payload runs in its own process group (for the
+/// watchdog), so boxpi is in the background until this restores it.
+#[cfg(target_os = "macos")]
+pub struct SavedForeground {
+    fd: i32,
+    pgid: libc::pid_t,
+}
+
+#[cfg(target_os = "macos")]
+impl SavedForeground {
+    pub fn save() -> Option<Self> {
+        let fd = tty_foreground_fd()?;
+        Some(Self { fd, pgid: unsafe { libc::getpgrp() } })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SavedForeground {
+    fn drop(&mut self) {
+        unsafe {
+            // boxpi is not the foreground group right now; ignore SIGTTOU
+            // around tcsetpgrp so restoring does not stop boxpi.
+            let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            let _ = libc::tcsetpgrp(self.fd, self.pgid);
+            libc::signal(libc::SIGTTOU, prev);
+        }
+    }
+}
+
 /// Configure the rlimits applied between fork and exec. Keeping this in one
 /// place means `run`, `probe` and the smoke helpers all enforce the same limits,
 /// not just the main launch path.
@@ -477,6 +522,10 @@ pub fn apply_rlimits(cmd: &mut std::process::Command, spec: &Spec) {
     } else {
         0
     };
+    // Only hand the terminal foreground to the payload when boxpi itself is
+    // currently in front; a backgrounded `boxpi ... &` must not steal the tty.
+    #[cfg(target_os = "macos")]
+    let fg_fd = tty_foreground_fd();
     #[cfg(not(target_os = "macos"))]
     #[allow(unused_variables)]
     let nproc: u64 = 0;
@@ -487,6 +536,14 @@ pub fn apply_rlimits(cmd: &mut std::process::Command, spec: &Spec) {
                 // Put the sandbox tree in its own process group so the parent
                 // watchdog can kill a process that ignores/outlives its child.
                 let _ = libc::setpgid(0, 0);
+                // Give that new group the controlling terminal. Without this,
+                // TUI payloads (pi/node setRawMode -> tcsetattr) get SIGTTOU and
+                // stop with state T, and tty reads get SIGTTIN.
+                if let Some(fd) = fg_fd {
+                    let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                    let _ = libc::tcsetpgrp(fd, libc::getpgrp());
+                    libc::signal(libc::SIGTTOU, prev);
+                }
             }
             let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             libc::setrlimit(libc::RLIMIT_CORE, &core);
@@ -740,6 +797,8 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
     }
 
     // fds were parked (fixed number, CLOEXEC cleared) during compile
+    #[cfg(target_os = "macos")]
+    let fg_guard = SavedForeground::save();
     let mut child = std::process::Command::new(&compiled.program);
     if compiled.clear_env {
         child.env_clear();
@@ -760,6 +819,8 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
             return Err(e);
         }
     };
+    #[cfg(target_os = "macos")]
+    drop(fg_guard);
     compiled.cleanup();
 
     // Turn "your state silently went into the upper" into a visible hint.
