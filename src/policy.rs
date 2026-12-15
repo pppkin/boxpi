@@ -967,6 +967,7 @@ pub fn resolve(
 
     let mut mask_exec_dirs = Vec::new();
     let mut mask_exec_files = Vec::new();
+    #[allow(unused_mut)]
     let mut exec_dir_pats: Vec<&str> = DEFAULT_MASK_EXEC_DIRS.to_vec();
     #[cfg(target_os = "macos")]
     exec_dir_pats.extend(DEFAULT_MASK_EXEC_DIRS_MACOS.iter().copied());

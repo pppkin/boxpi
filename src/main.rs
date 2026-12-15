@@ -402,7 +402,7 @@ fn print_summary(spec: &Spec, compiled: &backend::Compiled, degraded: Option<&st
 /// are all created inside the scope, and one `systemctl --user` call can audit
 /// or kill the whole run.
 #[cfg(target_os = "linux")]
-fn enter_scope(spec: &Spec) -> Option<String> {
+fn enter_scope(spec: &Spec, quiet: bool) -> Option<String> {
     if spec.mem_max == 0 && spec.tasks_max == 0 && spec.cpu_quota == 0 {
         return None;
     }
@@ -427,7 +427,9 @@ fn enter_scope(spec: &Spec) -> Option<String> {
     cmd.arg("--").arg(&exe);
     cmd.args(std::env::args_os().skip(1));
     cmd.env("BOXPI_SCOPED", "1");
-    eprintln!("boxpi: resource limits go through a systemd user scope (re-exec {exe:?})");
+    if !quiet {
+        eprintln!("boxpi: resource limits go through a systemd user scope (re-exec {exe:?})");
+    }
     let err = cmd.exec();
     Some(format!(
         "systemd-run: {err} (no systemd user manager? disable with --no-limits)"
@@ -437,7 +439,7 @@ fn enter_scope(spec: &Spec) -> Option<String> {
 /// macOS has no systemd user scopes; the seatbelt backend reports the missing
 /// cgroup limits as a launch note (never silently).
 #[cfg(not(target_os = "linux"))]
-fn enter_scope(_spec: &Spec) -> Option<String> {
+fn enter_scope(_spec: &Spec, _quiet: bool) -> Option<String> {
     None
 }
 
@@ -476,6 +478,7 @@ pub fn apply_rlimits(cmd: &mut std::process::Command, spec: &Spec) {
         0
     };
     #[cfg(not(target_os = "macos"))]
+    #[allow(unused_variables)]
     let nproc: u64 = 0;
     unsafe {
         cmd.pre_exec(move || {
@@ -689,7 +692,7 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
 
     // Resource limits: re-exec the whole of boxpi inside a transient systemd user scope first
     if !ra.dry_run && std::env::var_os("BOXPI_SCOPED").is_none() {
-        if let Some(err) = enter_scope(&spec) {
+        if let Some(err) = enter_scope(&spec, ra.quiet) {
             return Err(err);
         }
     }

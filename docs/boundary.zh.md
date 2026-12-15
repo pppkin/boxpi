@@ -507,7 +507,12 @@ socket 不可达、`net=none` 连不上真实本地监听而 `net=host` 可以�
 `tools/macos_gui_smoke.m`（AppKit 窗口 + 自己视图 PNG 截图）：display profile 必须
 连上 WindowServer 并产出 PNG；`display = "none"` profile（含 `untrusted`）必须
 fail closed，不能连上 WindowServer。macOS 检查还会验证已应用的 rlimit（`CORE`、`FSIZE`、
-`NOFILE`、`CPU`、`NPROC`，并披露 per-UID 基线）。`browser` 档内 headless Firefox
+`NOFILE`、`CPU`、`NPROC`，并披露 per-UID 基线）。Linux 检查还会验证已应用的 rlimit
+（`CORE=0`、`FSIZE`、`NOFILE`、`CPU`）、真实 `ro` 宿主视图（读宿主内容，写入留在
+tmp-overlay，退出后宿主文件不变）、包缓存落点（`cache = "shared"` 写回宿主；
+`cache = "private"` 对宿主不可见），以及加固后的 `narrow` 规则（带 reason 的合法掩码
+文件通过；不存在/目录/未掩码/缺 reason 以及 `~/.ssh/**` 等硬机密目录一律拒绝）。
+`browser` 档内 headless Firefox
 需产出截图，GUI Firefox 在 `--display wayland` 下需保持存活（A16）。
 
 **必须成功**：GPU 离屏自检（Linux 是 Vulkan compute dispatch + EGL readback；macOS 是

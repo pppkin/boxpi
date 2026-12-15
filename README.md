@@ -103,7 +103,10 @@ texture). MacOS additionally runs an AppKit window + own-view PNG screenshot
 helper: display profiles must connect to WindowServer and produce a PNG, while
 `display = "none"` profiles must fail closed. That is how "the GPU silently
 fell back to llvmpipe" or "display quietly disappeared" gets caught instead of
-shipped.
+shipped. On Linux the boundary batch also proves applied rlimits
+(`CORE=0`/`FSIZE`/`NOFILE`/`CPU`), that a `ro` host view is readable while
+writes never reach the host, that `cache=shared` writes through to the host
+while `cache=private` stays host-hidden, and the hardened `narrow` rejections.
 
 ## Configuration
 

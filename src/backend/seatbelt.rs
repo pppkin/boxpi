@@ -491,6 +491,7 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         if spec.cpu_time > 0 {
             enforced.push(format!("RLIMIT_CPU={}s per process", spec.cpu_time));
         }
+        #[cfg(target_os = "macos")]
         if spec.tasks_max > 0 {
             let base = crate::policy::macos_user_process_count();
             let nproc = crate::policy::macos_nproc_limit(spec);
@@ -738,13 +739,16 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
             "macOS Darwin temp dir is not writable for overlay-ephemeral: TMPDIR is the private per-run dir (Foundation tools that ignore TMPDIR may fail; fail-closed)"
                 .to_string(),
         );
-    } else if let Some(dtemp) = darwin_user_temp_dir() {
-        let dtemp = canonical(&dtemp);
-        rule(&mut p, "allow file-write*", "subpath", &dtemp);
-        notes.push(format!(
-            "macOS Darwin temp dir {} is writable (Foundation atomic writes/system tools ignore TMPDIR; shared per-user ephemeral dir, not cleaned by boxpi)",
-            dtemp.display()
-        ));
+    } else {
+        #[cfg(target_os = "macos")]
+        if let Some(dtemp) = darwin_user_temp_dir() {
+            let dtemp = canonical(&dtemp);
+            rule(&mut p, "allow file-write*", "subpath", &dtemp);
+            notes.push(format!(
+                "macOS Darwin temp dir {} is writable (Foundation atomic writes/system tools ignore TMPDIR; shared per-user ephemeral dir, not cleaned by boxpi)",
+                dtemp.display()
+            ));
+        }
     }
 
     // Host path grants: real binds (passthrough, shared caches, rw) and ro
@@ -1430,6 +1434,7 @@ mod tests {
             .find(|n| n.contains("macOS resource limits"))
             .expect("resource note");
         assert!(note.contains("RLIMIT_CPU=600s"));
+        #[cfg(target_os = "macos")]
         assert!(note.contains("RLIMIT_NPROC="));
         assert!(note.contains("mem_max=2048M"));
         assert!(note.contains("tmpfs_size=512M"));

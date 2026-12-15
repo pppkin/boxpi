@@ -9,6 +9,15 @@ use crate::policy::Spec;
 
 #[cfg(target_os = "linux")]
 pub mod bwrap;
+// LESSON (2026-12): both backend modules are type-checked on every target
+// because this single binary compiles them (seatbelt's unit tests also run on
+// Linux). Shipping the macOS port without building/testing on Linux broke
+// `cargo build` with E0425 (macos_user_process_count / macos_nproc_limit /
+// darwin_user_temp_dir referenced from ungated seatbelt.rs code). Rule: any
+// macOS-only helper call in seatbelt.rs must sit behind `#[cfg(target_os =
+// "macos")]`, and backend changes must pass `cargo build && cargo test` on
+// Linux as well as macOS. Keep probe checks symmetric too (linux_batch /
+// macos_batch) so new claims are re-proved on both platforms.
 pub mod seatbelt;
 
 #[allow(unused_imports)]

@@ -16,6 +16,11 @@ use crate::policy::HomeMode;
 use crate::policy::{self, Net, Overrides};
 use crate::state;
 
+#[cfg(target_os = "linux")]
+const RO_PROBE_BODY: &str = "boxpi-ro-probe-original\n";
+#[cfg(target_os = "linux")]
+const CACHE_PROBE_BODY: &str = "boxpi-cache-probe\n";
+
 pub fn run(args: &[OsString]) -> Result<i32, String> {
     let mut profile_name = "agent".to_string();
     let mut key = None;
@@ -76,9 +81,11 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     if profile.userns == policy::UsernsMode::Allow {
         command.push("--userns-allow".into());
     }
+    #[cfg(target_os = "linux")]
+    let base_command = command.clone();
     let ov = Overrides::default();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let mut spec = policy::resolve(&profile_name, &profile, None, &key, command, cwd, &ov)?;
+    let mut spec = policy::resolve(&profile_name, &profile, None, &key, command, cwd.clone(), &ov)?;
     #[cfg(target_os = "macos")]
     {
         // Tell the in-box checker what rlimits the host is about to apply so
@@ -100,10 +107,39 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     }
 
     if std::env::var_os("BOXPI_SCOPED").is_none() {
-        if let Some(err) = crate::enter_scope(&spec) {
+        if let Some(err) = crate::enter_scope(&spec, false) {
             return Err(err);
         }
     }
+    // Linux probe setup runs after the possible scope re-exec so host scratch
+    // files are created exactly once (in the scoped process).
+    #[cfg(target_os = "linux")]
+    let linux_ctx = {
+        let mut ov = Overrides::default();
+        let ctx = LinuxProbeCtx::setup(&spec, &mut ov);
+        spec = policy::resolve(
+            &profile_name,
+            &profile,
+            None,
+            &key,
+            base_command,
+            cwd.clone(),
+            &ov,
+        )?;
+        // Tell the in-box checker what rlimits the host is about to apply so
+        // the probe can prove they actually arrived across exec (same flags as
+        // macOS, minus the per-UID NPROC clamp).
+        for (flag, val) in [
+            ("--expect-fsize", spec.fsize),
+            ("--expect-nofile", spec.nofile),
+            ("--expect-cpu", spec.cpu_time),
+        ] {
+            spec.command.push(flag.into());
+            spec.command.push(val.to_string().into());
+        }
+        ctx.append_flags(&mut spec.command);
+        ctx
+    };
     check_limits(&spec);
 
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
@@ -147,6 +183,11 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     #[cfg(target_os = "macos")]
     let _keep_listener = &host_listener;
     let mut failures = i32::from(status.code().unwrap_or(1) != 0);
+    #[cfg(target_os = "linux")]
+    {
+        linux_ctx.finish(&mut failures);
+        linux_narrow_checks(&profile, &profile_name, &cwd, &mut failures);
+    }
 
     // Second pass: run the GPU helper as the sandbox's *direct payload*.
     // It is deliberately not forked from the in-box batch: under some postures
@@ -245,6 +286,297 @@ fn gpu_smoke_once(
     Ok(())
 }
 
+/// Host-side checks for the Linux probe: the real `ro` view must leave the host
+/// untouched while writes stay local, and package-cache writes must be
+/// host-visible for `cache = "shared"` or host-hidden for `cache = "private"`.
+#[cfg(target_os = "linux")]
+struct LinuxProbeCtx {
+    ro_dir: Option<PathBuf>,
+    cache_mode: Option<policy::CacheMode>,
+    cache_paths: Vec<PathBuf>,
+    cache_marker: String,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProbeCtx {
+    fn setup(spec: &policy::Spec, ov: &mut Overrides) -> Self {
+        let marker = format!(
+            ".boxpi-probe-{}-{}",
+            std::process::id(),
+            state::sanitize(&spec.key)
+        );
+        let mut ctx = LinuxProbeCtx {
+            ro_dir: None,
+            cache_mode: None,
+            cache_paths: Vec::new(),
+            cache_marker: marker,
+        };
+        let ro = policy::home_dir()
+            .join(".cache")
+            .join(format!("boxpi-probe-ro-{}", std::process::id()));
+        let ok = (|| -> std::io::Result<()> {
+            let _ = std::fs::remove_dir_all(&ro);
+            std::fs::create_dir_all(&ro)?;
+            std::fs::write(ro.join("keep.txt"), RO_PROBE_BODY)
+        })()
+        .is_ok();
+        if ok {
+            if let Some(s) = ro.to_str() {
+                ov.ro.push(s.to_string());
+            }
+            ctx.ro_dir = Some(ro);
+        }
+        let mut paths: Vec<PathBuf> = if spec.cache == policy::CacheMode::Shared {
+            spec.shared_caches.clone()
+        } else {
+            policy::SHARED_CACHE_DIRS
+                .iter()
+                .flat_map(|p| policy::expand(p))
+                .filter(|p| p.is_dir())
+                .collect()
+        };
+        paths.sort();
+        paths.dedup();
+        for p in &paths {
+            let _ = std::fs::remove_file(p.join(&ctx.cache_marker));
+        }
+        if !paths.is_empty() {
+            ctx.cache_mode = Some(spec.cache);
+            ctx.cache_paths = paths;
+        }
+        ctx
+    }
+
+    fn append_flags(&self, command: &mut Vec<OsString>) {
+        if let Some(ro) = &self.ro_dir {
+            command.push("--ro-probe".into());
+            command.push(ro.clone().into_os_string());
+        }
+        if let Some(mode) = self.cache_mode {
+            command.push("--cache-probe-mode".into());
+            command.push(mode.label().into());
+            command.push("--cache-probe-marker".into());
+            command.push(self.cache_marker.clone().into());
+            for p in &self.cache_paths {
+                command.push("--cache-probe-path".into());
+                command.push(p.clone().into_os_string());
+            }
+        }
+    }
+
+    fn finish(self, failures: &mut i32) {
+        if let Some(ro) = &self.ro_dir {
+            let keep = std::fs::read(ro.join("keep.txt"));
+            let new_exists = ro.join("new.txt").exists();
+            let unchanged = matches!(&keep, Ok(b) if b == RO_PROBE_BODY.as_bytes());
+            let ok = unchanged && !new_exists;
+            host_check(
+                failures,
+                "ro view host untouched",
+                ok,
+                if ok {
+                    "host keep.txt unchanged, new.txt did not appear"
+                } else {
+                    "host file changed or new file appeared (LEAK)"
+                },
+            );
+        }
+        if let Some(mode) = self.cache_mode {
+            match mode {
+                policy::CacheMode::Shared => {
+                    let leaked = self
+                        .cache_paths
+                        .iter()
+                        .filter(|p| {
+                            std::fs::read(p.join(&self.cache_marker))
+                                .map(|b| b != CACHE_PROBE_BODY.as_bytes())
+                                .unwrap_or(true)
+                        })
+                        .count();
+                    let ok = leaked == 0;
+                    let detail = if ok {
+                        format!(
+                            "{} cache dir(s) wrote through to the host",
+                            self.cache_paths.len()
+                        )
+                    } else {
+                        format!(
+                            "{leaked}/{} marker(s) missing on host",
+                            self.cache_paths.len()
+                        )
+                    };
+                    host_check(failures, "cache=shared host-visible", ok, &detail);
+                }
+                policy::CacheMode::Private => {
+                    let leaked = self
+                        .cache_paths
+                        .iter()
+                        .filter(|p| p.join(&self.cache_marker).exists())
+                        .count();
+                    let ok = leaked == 0;
+                    let detail = if ok {
+                        format!(
+                            "{} cache dir(s) stayed inside the box",
+                            self.cache_paths.len()
+                        )
+                    } else {
+                        format!(
+                            "{leaked}/{} marker(s) reached the host (LEAK)",
+                            self.cache_paths.len()
+                        )
+                    };
+                    host_check(failures, "cache=private host-hidden", ok, &detail);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxProbeCtx {
+    fn drop(&mut self) {
+        if let Some(ro) = &self.ro_dir {
+            let _ = std::fs::remove_dir_all(ro);
+        }
+        for p in &self.cache_paths {
+            let _ = std::fs::remove_file(p.join(&self.cache_marker));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_check(failures: &mut i32, name: &str, ok: bool, detail: &str) {
+    println!(
+        "{}  {:<38} {}",
+        if ok { "PASS" } else { "FAIL" },
+        name,
+        detail
+    );
+    if !ok {
+        *failures += 1;
+    }
+}
+
+/// Host-side proof that the hardened `narrow` rules still fail closed. Uses
+/// scratch files under boxpi's own state dir; no sandbox run needed.
+#[cfg(target_os = "linux")]
+fn linux_narrow_checks(
+    profile: &policy::Profile,
+    profile_name: &str,
+    cwd: &Path,
+    failures: &mut i32,
+) {
+    let root = state::state_root().join(format!("probe-narrow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let key = format!("{profile_name}:probe-narrow");
+    let resolve = |app: &policy::AppOverride| -> Result<policy::Spec, String> {
+        let cmd: Vec<OsString> = vec!["/bin/true".into()];
+        policy::resolve(
+            profile_name,
+            profile,
+            Some(app),
+            &key,
+            cmd,
+            cwd.to_path_buf(),
+            &Overrides::default(),
+        )
+    };
+
+    let valid = root.join("valid.json");
+    let _ = std::fs::write(&valid, "x");
+    let valid_app = policy::AppOverride {
+        mask_read: vec![valid.display().to_string()],
+        narrow: vec![valid.display().to_string()],
+        reason: "probe".into(),
+        ..Default::default()
+    };
+    let ok = match resolve(&valid_app) {
+        Ok(spec) => spec.narrow.contains(&valid) && !spec.mask_read_files.contains(&valid),
+        Err(_) => false,
+    };
+    host_check(
+        failures,
+        "narrow policy: accepts masked file",
+        ok,
+        "file masked by app, unmasked with reason",
+    );
+
+    let dir = root.join("secretdir");
+    let _ = std::fs::create_dir_all(&dir);
+    let dir_app = policy::AppOverride {
+        mask_read: vec![dir.display().to_string()],
+        narrow: vec![dir.display().to_string()],
+        reason: "probe".into(),
+        ..Default::default()
+    };
+    let dir_rejected = resolve(&dir_app).is_err();
+    let missing_app = policy::AppOverride {
+        narrow: vec![root.join("missing.json").display().to_string()],
+        reason: "probe".into(),
+        ..Default::default()
+    };
+    let missing_rejected = resolve(&missing_app).is_err();
+    let loose = root.join("loose.txt");
+    let _ = std::fs::write(&loose, "x");
+    let loose_app = policy::AppOverride {
+        narrow: vec![loose.display().to_string()],
+        reason: "probe".into(),
+        ..Default::default()
+    };
+    let loose_rejected = resolve(&loose_app).is_err();
+    let no_reason_app = policy::AppOverride {
+        mask_read: vec![valid.display().to_string()],
+        narrow: vec![valid.display().to_string()],
+        reason: String::new(),
+        ..Default::default()
+    };
+    let no_reason_rejected = resolve(&no_reason_app).is_err();
+    let mut accepted = Vec::new();
+    if !dir_rejected {
+        accepted.push("directory");
+    }
+    if !missing_rejected {
+        accepted.push("missing");
+    }
+    if !loose_rejected {
+        accepted.push("unmasked");
+    }
+    if !no_reason_rejected {
+        accepted.push("no-reason");
+    }
+    let ok = accepted.is_empty();
+    let detail = if ok {
+        "directory/missing/unmasked/no-reason all fail closed".to_string()
+    } else {
+        format!("accepted: {}", accepted.join(","))
+    };
+    host_check(failures, "narrow policy: rejects bad targets", ok, &detail);
+
+    let ssh = root.join(".ssh");
+    let _ = std::fs::create_dir_all(&ssh);
+    let ssh_cfg = ssh.join("config");
+    let _ = std::fs::write(&ssh_cfg, "x");
+    let ssh_app = policy::AppOverride {
+        mask_read: vec![ssh.display().to_string(), ssh_cfg.display().to_string()],
+        narrow: vec![ssh_cfg.display().to_string()],
+        reason: "probe".into(),
+        ..Default::default()
+    };
+    let hard_rejected = resolve(&ssh_app).is_err();
+    host_check(
+        failures,
+        "narrow policy: rejects hard secrets",
+        hard_rejected,
+        "~/.ssh/** is never unmaskable even with a reason",
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "macos")]
 pub fn gui_smoke_path() -> Option<PathBuf> {
     let mut cands = vec![PathBuf::from(env!("OUT_DIR")).join("boxpi-gui-smoke")];
     if let Ok(e) = std::env::current_exe() {
@@ -374,7 +706,7 @@ pub fn run_gpu_smoke() -> Option<(i32, String)> {
 #[cfg(target_os = "linux")]
 fn check_limits(spec: &policy::Spec) {
     if spec.mem_max == 0 && spec.tasks_max == 0 && spec.cpu_quota == 0 {
-        println!("INFO  resource limits                     unset (add --mem/--tasks/--cpu)");
+        println!("INFO  cgroup limits                      unset (rlimits are checked in-box)");
         return;
     }
     let cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
@@ -515,6 +847,51 @@ pub fn batch(args: &[OsString]) -> Result<i32, String> {
 
 #[cfg(target_os = "linux")]
 fn linux_batch(args: &[OsString]) -> Result<i32, String> {
+    let mut expect_fsize = 0u64;
+    let mut expect_nofile = 0u64;
+    let mut expect_cpu = 0u64;
+    let mut ro_probe: Option<PathBuf> = None;
+    let mut cache_mode: Option<String> = None;
+    let mut cache_marker: Option<String> = None;
+    let mut cache_paths: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].to_string_lossy().to_string();
+        match s.as_str() {
+            "--expect-fsize" => {
+                i += 1;
+                expect_fsize = args.get(i).and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
+            }
+            "--expect-nofile" => {
+                i += 1;
+                expect_nofile = args.get(i).and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
+            }
+            "--expect-cpu" => {
+                i += 1;
+                expect_cpu = args.get(i).and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
+            }
+            "--ro-probe" => {
+                i += 1;
+                ro_probe = args.get(i).map(PathBuf::from);
+            }
+            "--cache-probe-mode" => {
+                i += 1;
+                cache_mode = args.get(i).map(|v| v.to_string_lossy().to_string());
+            }
+            "--cache-probe-marker" => {
+                i += 1;
+                cache_marker = args.get(i).map(|v| v.to_string_lossy().to_string());
+            }
+            "--cache-probe-path" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cache_paths.push(PathBuf::from(v));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
     let mut c = Checker {
         fail: 0,
         expect_net_off: args.iter().any(|a| a == "--net-off"),
@@ -678,6 +1055,93 @@ fn linux_batch(args: &[OsString]) -> Result<i32, String> {
     // --- sudo -------------------------------------------------------------
     let sudo_ok = unsafe { libc::access(c"/usr/bin/sudo".as_ptr(), libc::X_OK) } == 0;
     c.check("sudo not executable", !sudo_ok, "");
+
+    // --- rlimits (set in the host pre_exec before bwrap) -------------------
+    let rl = |res: libc::__rlimit_resource_t| -> (u64, u64) {
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if unsafe { libc::getrlimit(res, &mut r) } == 0 {
+            (r.rlim_cur, r.rlim_max)
+        } else {
+            (u64::MAX, u64::MAX)
+        }
+    };
+    let (core_cur, _) = rl(libc::RLIMIT_CORE);
+    c.check("rlimit CORE=0", core_cur == 0, &format!("{core_cur}"));
+    if expect_fsize > 0 {
+        let (cur, _) = rl(libc::RLIMIT_FSIZE);
+        c.check(
+            "rlimit FSIZE",
+            cur == expect_fsize,
+            &format!("{cur} (expected {expect_fsize})"),
+        );
+    }
+    if expect_nofile > 0 {
+        let (cur, _) = rl(libc::RLIMIT_NOFILE);
+        c.check(
+            "rlimit NOFILE",
+            cur == expect_nofile,
+            &format!("{cur} (expected {expect_nofile})"),
+        );
+    }
+    if expect_cpu > 0 {
+        let (cur, _) = rl(libc::RLIMIT_CPU);
+        c.check(
+            "rlimit CPU",
+            cur == expect_cpu,
+            &format!("{cur}s (expected {expect_cpu}s)"),
+        );
+    }
+
+    // --- ro view (reads host, writes stay in tmp-overlay) ------------------
+    if let Some(ro) = &ro_probe {
+        let read = std::fs::read(ro.join("keep.txt"));
+        let (ok, detail) = match &read {
+            Ok(b) => (
+                b == RO_PROBE_BODY.as_bytes(),
+                format!("{} bytes", b.len()),
+            ),
+            Err(e) => (
+                false,
+                e.raw_os_error().map(errname).unwrap_or_else(|| e.to_string()),
+            ),
+        };
+        c.check("ro view reads host content", ok, &detail);
+        let write_ok = std::fs::write(ro.join("keep.txt"), b"modified-inside-box\n").is_ok()
+            && std::fs::write(ro.join("new.txt"), b"new-inside-box\n").is_ok();
+        let local = std::fs::read(ro.join("keep.txt"))
+            .map(|b| b == b"modified-inside-box\n")
+            .unwrap_or(false);
+        c.check("ro view writes stay local", write_ok && local, "tmp-overlay");
+    }
+
+    // --- package cache (host-visible shared vs host-hidden private) --------
+    if let (Some(mode), Some(marker)) = (cache_mode.as_deref(), cache_marker.as_deref()) {
+        if !cache_paths.is_empty() {
+            use std::io::Write;
+            let mut failed = Vec::new();
+            for p in &cache_paths {
+                let m = p.join(marker);
+                let r = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&m)
+                    .and_then(|mut f| f.write_all(CACHE_PROBE_BODY.as_bytes()));
+                if let Err(e) = r {
+                    failed.push(format!(
+                        "{}: {}",
+                        p.display(),
+                        errname(e.raw_os_error().unwrap_or(0))
+                    ));
+                }
+            }
+            let detail = if failed.is_empty() {
+                format!("{} dir(s)", cache_paths.len())
+            } else {
+                failed.join("; ")
+            };
+            c.check(&format!("cache={mode} write"), failed.is_empty(), &detail);
+        }
+    }
 
     // --- network ----------------------------------------------------------
     if c.expect_net_off {

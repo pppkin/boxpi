@@ -91,7 +91,9 @@ boxpi run agent --app pi -- pi
 Metal kernel、dispatch 并离屏渲染读回）。macOS 还会额外跑 AppKit 窗口 + 自己视图 PNG
 截图 helper：display profile 必须连上 WindowServer 并产出 PNG，`display = "none"`
 必须 fail closed。这样"GPU 悄悄掉回 llvmpipe"或"display 悄悄没了"才会被抓出来，而不
-是被发出去。
+是被发出去。Linux 侧的边界批处理还会验证已应用的 rlimit（`CORE=0`/`FSIZE`/
+`NOFILE`/`CPU`）、`ro` 宿主视图（可读宿主内容，写入不进宿主）、`cache=shared` 写回宿主 /
+`cache=private` 不落宿主，以及 `narrow` 加固后的拒绝规则。
 
 ## 配置
 

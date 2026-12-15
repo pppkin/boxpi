@@ -618,7 +618,13 @@ offscreen render/readback) inside each profile and `tools/macos_gui_smoke.m`
 WindowServer and produce a PNG, while `display = "none"` profiles (and
 `untrusted`) must fail closed with no WindowServer connection. macOS checks also
 verify the applied rlimits (`CORE`, `FSIZE`, `NOFILE`, `CPU`, `NPROC`, with the
-per-UID baseline disclosed). Headless Firefox in the `browser` profile produces
+per-UID baseline disclosed). On Linux the probe also verifies the applied
+rlimits (`CORE=0`, `FSIZE`, `NOFILE`, `CPU`), a real `ro` host view (reads host
+content, writes stay in tmp-overlay, host files untouched after exit), package
+cache placement (`cache = "shared"` writes through to the host;
+`cache = "private"` stays host-hidden), and the hardened `narrow` rules
+(accepts a masked file with a reason; rejects missing/directory/unmasked/
+no-reason targets and hard-secret trees such as `~/.ssh/**`). Headless Firefox in the `browser` profile produces
 a screenshot, and a GUI Firefox process stays alive under `--display wayland`
 (A16).
 
