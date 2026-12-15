@@ -63,6 +63,7 @@ boxpi 不发明隔离机制：Linux 上隔离由 bubblewrap 负责，macOS 上�
 boxpi run agent  -- ./some-untrusted-binary      # 关进盒子，状态按 key 持久化
 boxpi run game   -- steam
 boxpi run agent  --dry-run -- ./game            # 只打印摘要与 bwrap argv
+boxpi learn agent -- ./some-app                 # 从本次运行推导 apps/<app>.toml 建议
 boxpi probe agent                               # 边界自测（红绿表）
 boxpi doctor                                    # 依赖与能力探测
 boxpi du                                        # 每个 persist key 的体积
@@ -115,6 +116,7 @@ Metal kernel、dispatch 并离屏渲染读回）。macOS 还会额外跑 AppKit 
 | `devices` | 追加设备（只能加） |
 | `env` | 追加环境变量（字面量，展开 `~/`，不继承宿主） |
 | `narrow` + `reason` | app 作用域解封默认机密掩蔽：必须是已存在的、确实被掩蔽的普通文件，必须写理由，身份/凭据目录树永不可解封 |
+| `mach` / `mach_prefixes` | 仅 macOS：app 作用域追加 mach-lookup 授权（精确 global name，或以 `.` 结尾的前缀）。剪贴板 / 钥匙串（`securityd`）/ TCC / window server 是硬黑名单，覆盖它们的点前缀也会被拒；授权在启动摘要打印，SBPL 里硬拒绝规则仍排在最后 |
 
 ```toml
 # ~/.config/boxpi/apps/pi.toml
@@ -140,6 +142,26 @@ Homebrew/pnpm 缓存等）以宿主持久可写方式共享（macOS 私有 HOME 
 另外注意 `home = "overlay-persist"` 意味着写入落在 `~/.local/state/boxpi/<key>/upper`，
 宿主看不到。`boxpi run` 退出时会报告数量与主要落点；要改回真实目录就用 `--passthrough`
 （共享整个目录）或 `narrow`（解封单个文件）。
+
+## 推导 app 补丁（`boxpi learn`）
+
+`boxpi learn <profile> [run options] -- <command...>` 用**未放宽的现有策略**跑一次命令，
+打印建议的 `~/.config/boxpi/apps/<program>.toml` 补丁供人 review：
+
+- **macOS**：从统一日志（`log stream`）读取 Seatbelt `deny` 报告，只保留 payload
+  进程组的记录再分类：`$HOME` 内被拒的写入给出 `rw` 建议（最近的已存在目录，绝不建议
+  `$HOME` 本身）；执行面/掩蔽路径的写入列为“掩蔽压过授权”；非硬机密文件的读取拒绝列为
+  `narrow` 候选（硬机密只列出、永不可解封）；具体 `mach-lookup` 名字给出 `mach = [...]`
+  建议（硬拒服务和 `mach-register` 仍留在 profile-level 桶）；`apps/*.toml` 不能表达的项
+  （`network-*`，以及 `file-ioctl` 这类终端 raw mode 的后端缺口）单独列出。还会在运行前后
+  快照私有 HOME，报告新出现且与宿主已有路径同名的阴影条目——例如扩展在盒内私有创建
+  `~/.local/share/opencode-console`，而宿主存在带登录凭据的同名目录。
+- **Linux**：没有 Seatbelt 那样的拒绝日志；`learn` 从现有 upper 增量报告落进 overlay
+  upper（宿主不可见）的写入。
+- `learn` 永不修改 profile 或 app 文件，也永不为了观察而放宽沙盒：它观察的就是你本来要跑的
+  那次运行。需要干净初始状态时用 `--ephemeral` 或新的 `--name`。
+- 局限：存活短于 ~25ms PID 采样间隔的孙进程产生的拒绝可能漏掉；既没产生拒绝也没在私有
+  HOME 留下新条目的“缺失宿主路径”对 learn 不可见。
 
 ## 资源上限
 
@@ -192,6 +214,7 @@ src/backend/seatbelt.rs Spec -> SBPL profile + sandbox-exec argv          [macOS
 src/seccomp.rs         手写 cBPF，无 libseccomp 依赖                      [Linux]
 src/portals.rs         xdg-dbus-proxy 接口级白名单
 src/probe.rs           边界自测（宿主半 + 盒内半）
+src/learn.rs           deny-trace 分类器 + app 补丁建议（`boxpi learn`）
 src/state.rs           overlay 租约(flock) / du / forget / 审计日志
 src/envs.rs            环境变量白名单
 src/doctor.rs          依赖与能力探测
@@ -214,7 +237,9 @@ src/doctor.rs          依赖与能力探测
 - X11 只以盒内嵌套 Xwayland 的形式存在；它解决 X 客户端互相监听，不解决剪贴板。
 - `audio = "full"` 包含麦克风；仅输出模式未实现。
 - `std` 档的 seccomp 不覆盖 32 位（multilib）载荷，`strict` 档直接杀。
-- `boxpi learn`（从 trace 推导 `apps/*.toml`）未实现。
+- `boxpi learn` 可从一次运行推导 `apps/*.toml` 授权建议：macOS 读取统一日志里的
+  Seatbelt 拒绝并快照私有 HOME；Linux 报告 overlay upper 写入（无拒绝日志）。它只打印
+  建议供人 review，永不写文件、永不放宽策略。
 - macOS 私有 HOME 下，`$HOME` 内的显式 `passthrough`/`ro`/`rw`/`narrow` 授权
   （包括 profile `cache = "shared"` 的包缓存）会 symlink 进私有 HOME，使
   `$HOME/.pi` 保持 Linux 语义；已存在的容器本地条目会改名为

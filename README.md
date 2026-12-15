@@ -72,6 +72,7 @@ it shows up in a diff.
 boxpi run agent  -- ./some-untrusted-binary      # box it, state persists per key
 boxpi run game   -- steam
 boxpi run agent  --dry-run -- ./game            # print the summary + bwrap argv only
+boxpi learn agent -- ./some-app                 # derive suggested apps/<app>.toml grants
 boxpi probe agent                               # boundary self-test (red/green)
 boxpi doctor                                    # dependencies and capabilities
 boxpi du                                        # size of every persist key
@@ -128,6 +129,7 @@ An `apps/<program>.toml` file is a **compatibility patch, not a profile**:
 | `devices` | additional devices (add only) |
 | `env` | extra env vars (literals, `~/` expanded, never inherited) |
 | `narrow` + `reason` | app-scoped unmasking of a default secret mask: must name an existing, actually-masked regular file, must justify it, and identity/credential trees are never unmaskable |
+| `mach` / `mach_prefixes` | macOS only: add-only mach-lookup grant for an app (exact global names, or prefixes ending in `.`). Clipboard / keychain (`securityd`) / TCC / window-server services are a hard blacklist and a prefix that would cover one is refused; grants are printed in the summary, and hard denies stay last in the SBPL |
 
 ```toml
 # ~/.config/boxpi/apps/pi.toml
@@ -155,6 +157,34 @@ Note that `home = "overlay-persist"` means writes land in
 `~/.local/state/boxpi/<key>/upper`, which the host cannot see. `boxpi run`
 reports the count and the top directories at exit; `--passthrough` (share a
 whole directory) or `narrow` (unmask one file) is how you opt out.
+
+## Learning an app patch (`boxpi learn`)
+
+`boxpi learn <profile> [run options] -- <command...>` runs the command once
+under the **unchanged** policy and prints a suggested
+`~/.config/boxpi/apps/<program>.toml` patch for a human to review:
+
+- **macOS**: Seatbelt `deny` reports are read from the unified log (`log stream`),
+  filtered to the payload's process group, then classified: denied writes under
+  `$HOME` become `rw` suggestions (nearest existing directory, never `$HOME`
+  itself), denied runs under the exec surface are reported as mask wins,
+  non-hard masked file reads become `narrow` candidates (hard secrets are listed
+  as never unmaskable), concrete `mach-lookup` names become a `mach = [...]`
+  suggestion (hard-denied services and `mach-register` stay in the
+  profile-level bucket), and everything an `apps/*.toml` cannot express
+  (`network-*`, and backend gaps such as `file-ioctl` for terminal raw mode) is
+  reported separately. It also snapshots the private HOME before and
+  after the run and reports new entries that shadow an existing host path — e.g.
+  an extension creating `~/.local/share/opencode-console` privately while the
+  host copy (and its sign-in) exists.
+- **Linux**: there is no Seatbelt-style deny log; learn reports the writes that
+  landed in the overlay upper (host-invisible) from the existing upper diff.
+- Learn never edits profiles or app files and never relaxes the sandbox: it
+  observes the run you would have done anyway. For fresh-state observations use
+  `--ephemeral` or a new `--name`.
+- Limits: denials from grandchildren shorter than the ~25 ms PID sampling can be
+  missed; a missing host path that causes neither a denial nor a new private
+  entry is invisible to learn.
 
 ## Resource limits
 
@@ -211,6 +241,7 @@ src/backend/seatbelt.rs Spec -> SBPL profile + sandbox-exec argv          [macOS
 src/seccomp.rs         hand-written cBPF, no libseccomp dependency        [Linux]
 src/portals.rs         xdg-dbus-proxy interface allowlist
 src/probe.rs           boundary self-test (host half + in-box half)
+src/learn.rs           deny-trace classifier + app-patch suggestions (`boxpi learn`)
 src/state.rs           overlay lease (flock) / du / forget / audit log
 src/envs.rs            environment allowlist
 src/doctor.rs          dependency and capability probe
@@ -237,7 +268,10 @@ src/doctor.rs          dependency and capability probe
 - `audio = "full"` includes the microphone; output-only is not implemented.
 - 32-bit (multilib) payloads are not covered by the seccomp filter under
   `std`, and are killed under `strict`.
-- `boxpi learn` (deriving `apps/*.toml` from a trace) is not implemented.
+- `boxpi learn` derives suggested `apps/*.toml` grants from a run: macOS reads
+  Seatbelt denials from the unified log and snapshots the private HOME; Linux
+  reports overlay-upper writes (no deny log). It only prints suggestions for
+  human review and never edits files or relaxes the policy.
 - On macOS's private HOME, explicit `passthrough`/`ro`/`rw`/`narrow` grants
   under `$HOME` (including profile `cache = "shared"` package caches) are
   symlinked into the private HOME so `$HOME/.pi` keeps Linux semantics;

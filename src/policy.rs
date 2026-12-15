@@ -247,6 +247,15 @@ pub struct AppOverride {
     /// never be unmasked
     #[serde(default)]
     pub narrow: Vec<String>,
+    /// macOS mach-lookup global service names this app needs (e.g. CoreDevice /
+    /// CoreSimulator / usbmuxd for device discovery). Add-only and exact:
+    /// hard-denied services are refused, no wildcards in this field.
+    #[serde(default)]
+    pub mach: Vec<String>,
+    /// macOS mach-lookup name prefixes (must end with `.`); refused when the
+    /// prefix would cover a hard-denied service.
+    #[serde(default)]
+    pub mach_prefixes: Vec<String>,
     /// Why those paths are unmasked (mandatory whenever `narrow` is non-empty)
     #[serde(default)]
     pub reason: String,
@@ -413,7 +422,7 @@ pub const SHARED_CACHE_DIRS: &[&str] = &[
 /// an identity, browser profile, keychain or credential store. Checking any
 /// ancestor component (not only the leaf filename) prevents `narrow` from
 /// opening `~/.ssh/config` or a nested credential file.
-fn hard_secret(p: &Path) -> bool {
+pub(crate) fn hard_secret(p: &Path) -> bool {
     let s = p.to_string_lossy();
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     // Directory roots themselves (e.g. the literal path `~/.ssh` before a
@@ -523,6 +532,42 @@ fn hard_secret(p: &Path) -> bool {
     })
 }
 
+/// macOS mach services that `apps/<app>.toml` may **never** grant. These are
+/// the lateral-control / secret daemons: clipboard, keychain/securityd, TCC and
+/// the window server (which the profile `display` axis owns, not an app patch).
+/// A prefix grant that would cover any of these is refused too.
+pub const HARD_DENY_MACH: &[&str] = &[
+    "com.apple.pasteboard.1",
+    "com.apple.securityd",
+    "com.apple.securityd.xpc",
+    "com.apple.security.authtrampoline",
+    "com.apple.windowserver.active",
+    "com.apple.TCC",
+    "com.apple.authd",
+    "com.apple.system.loginwindow",
+    "com.apple.system.DirectoryService",
+];
+pub const HARD_DENY_MACH_PREFIXES: &[&str] = &["com.apple.securityd.", "com.apple.TCC."];
+
+/// True when a mach global name is on the hard blacklist (exact or under a
+/// hard-denied prefix).
+pub fn hard_deny_mach(name: &str) -> bool {
+    HARD_DENY_MACH.iter().any(|d| name == *d)
+        || HARD_DENY_MACH_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// mach service names are interpolated into SBPL; accept only a safe charset
+/// (Xcode uses `@` in some notification names) so a patch cannot inject rules.
+pub fn valid_mach_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@')
+        })
+        && s != "."
+        && s != ".."
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Overrides {
     pub userns: Option<UsernsMode>,
@@ -572,6 +617,11 @@ pub struct Spec {
     /// When a narrow target sits inside a wholly-masked parent directory, bind it
     /// back (rw) after the mask has been applied
     pub narrow_rebind: Vec<PathBuf>,
+    /// macOS mach-lookup global services granted by this app patch (add-only,
+    /// never a hard-denied service)
+    pub mach: Vec<String>,
+    /// macOS mach-lookup global-name prefixes granted by this app patch
+    pub mach_prefixes: Vec<String>,
     pub env_extra: Vec<(String, String)>,
     pub rw: Vec<PathBuf>,
     /// rw paths that were added automatically from the cwd by a profile.
@@ -693,6 +743,14 @@ impl Spec {
             v.push(format!(
                 "unmasked (app scope, this key only): {} -- the file is readable/writable inside the box",
                 n.display()
+            ));
+        }
+        if !self.mach.is_empty() || !self.mach_prefixes.is_empty() {
+            let mut svcs: Vec<String> = self.mach.clone();
+            svcs.extend(self.mach_prefixes.iter().map(|p| format!("{p}*")));
+            v.push(format!(
+                "macOS mach-lookup granted by the app patch (add-only; clipboard/keychain/TCC/window-server stay denied): {}",
+                svcs.join(" ")
             ));
         }
         v
@@ -1126,6 +1184,44 @@ pub fn resolve(
         }
     }
 
+    // ---- mach: app-scoped XPC (locked to exact names, hard blacklist) -------
+    let mut mach: Vec<String> = Vec::new();
+    let mut mach_prefixes: Vec<String> = Vec::new();
+    if let Some(a) = app {
+        for name in &a.mach {
+            let n = name.trim();
+            if !valid_mach_name(n) {
+                return Err(format!(
+                    "app `{key}`: invalid mach service name `{name}` (allowed: [A-Za-z0-9._@-], max 128 chars; no spaces or wildcards)"
+                ));
+            }
+            if hard_deny_mach(n) {
+                return Err(format!(
+                    "refusing mach {n}: clipboard / keychain / TCC / window-server services are never grantable by an app patch (hard blacklist; display is a profile axis)"
+                ));
+            }
+            if !mach.iter().any(|x| x == n) {
+                mach.push(n.to_string());
+            }
+        }
+        for pfx in &a.mach_prefixes {
+            let p = pfx.trim();
+            if !p.ends_with('.') || !valid_mach_name(p) {
+                return Err(format!(
+                    "app `{key}`: invalid mach prefix `{pfx}` (must end with `.` and use [A-Za-z0-9._@-])"
+                ));
+            }
+            if hard_deny_mach(p) || HARD_DENY_MACH.iter().any(|d| d.starts_with(p)) {
+                return Err(format!(
+                    "refusing mach prefix {p}: it would cover a hard-denied service (clipboard / keychain / TCC / window server)"
+                ));
+            }
+            if !mach_prefixes.iter().any(|x| x == p) {
+                mach_prefixes.push(p.to_string());
+            }
+        }
+    }
+
     // ---- passthrough: real bind of host state, mounted before masks --------
     let mut passthrough: Vec<PathBuf> = Vec::new();
     for p in app
@@ -1299,6 +1395,8 @@ pub fn resolve(
         shared_caches,
         narrow,
         narrow_rebind,
+        mach,
+        mach_prefixes,
         env_extra,
         rw: rw.into_iter().collect(),
         auto_rw,
@@ -1561,6 +1659,55 @@ mod tests {
             ..Default::default()
         };
         assert!(resolve("agent", &p, Some(&app), "k", cmd, d.clone(), &ov).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mach_grants_accept_exact_names_and_refuse_hard_denied() {
+        let d = scratch("mach");
+        let p = base_profile();
+        let ov = Overrides::default();
+        let cmd = vec!["/bin/true".into()];
+        let app = AppOverride {
+            mach: vec![
+                "com.apple.CoreSimulator.CoreSimulatorService".into(),
+                "com.apple.usbmuxd".into(),
+            ],
+            mach_prefixes: vec!["com.apple.dt.".into()],
+            ..Default::default()
+        };
+        let spec = resolve("agent", &p, Some(&app), "k", cmd.clone(), d.clone(), &ov).unwrap();
+        assert_eq!(spec.mach.len(), 2);
+        assert_eq!(spec.mach_prefixes, vec!["com.apple.dt.".to_string()]);
+
+        // Clipboard / keychain / TCC / window server are never grantable.
+        for bad in [
+            "com.apple.pasteboard.1",
+            "com.apple.securityd",
+            "com.apple.securityd.xpc",
+            "com.apple.windowserver.active",
+        ] {
+            let app = AppOverride { mach: vec![bad.into()], ..Default::default() };
+            let e = resolve("agent", &p, Some(&app), "k", cmd.clone(), d.clone(), &ov).unwrap_err();
+            assert!(e.contains("hard blacklist"), "{bad}: {e}");
+        }
+        // A prefix that would cover a hard-denied service is refused.
+        for bad in ["com.apple.", "com.apple.securityd.", "com.apple.TCC."] {
+            let app = AppOverride { mach_prefixes: vec![bad.into()], ..Default::default() };
+            let e = resolve("agent", &p, Some(&app), "k", cmd.clone(), d.clone(), &ov).unwrap_err();
+            assert!(e.contains("hard-denied"), "{bad}: {e}");
+        }
+        // Injection / malformed names fail closed.
+        for bad in ["com.apple.foo\" (allow file-write*)", "", "com.apple.foo bar", "*", ".."] {
+            let app = AppOverride { mach: vec![bad.into()], ..Default::default() };
+            assert!(
+                resolve("agent", &p, Some(&app), "k", cmd.clone(), d.clone(), &ov).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        // Prefixes must end with a dot.
+        let app = AppOverride { mach_prefixes: vec!["com.apple.dt".into()], ..Default::default() };
+        assert!(resolve("agent", &p, Some(&app), "k", cmd.clone(), d.clone(), &ov).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

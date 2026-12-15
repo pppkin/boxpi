@@ -608,6 +608,9 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     for svc in [
         "com.apple.system.logger",
         "com.apple.logd",
+        // libsystem log submission; every process looks it up while logging
+        // (denying it floods the violation log ~250x per command, no lateral control)
+        "com.apple.diagnosticd",
         "com.apple.TrustEvaluationAgent",
         "com.apple.trustd.agent",
         "com.apple.trustd",
@@ -615,6 +618,25 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         "com.apple.SystemConfiguration.configd",
     ] {
         rule_name(&mut p, "allow", svc);
+    }
+    // App-patch mach grants (add-only, exact names / prefixes). Emitted before
+    // the hard denies below so a hard-denied service stays denied even if a
+    // validation bug ever let one through (resolve() already refuses it).
+    if !spec.mach.is_empty() || !spec.mach_prefixes.is_empty() {
+        p.push_str("; app-patch mach-lookup grants (add-only; hard-denied services stay denied)\n");
+        for svc in &spec.mach {
+            rule_name(&mut p, "allow", svc);
+        }
+        for pfx in &spec.mach_prefixes {
+            rule_name_filter(&mut p, "allow mach-lookup", "global-name-prefix", pfx);
+            rule_name_filter(&mut p, "allow mach-lookup", "local-name-prefix", pfx);
+        }
+        let mut svcs: Vec<String> = spec.mach.clone();
+        svcs.extend(spec.mach_prefixes.iter().map(|p| format!("{p}*")));
+        notes.push(format!(
+            "macOS mach-lookup granted by the app patch (add-only; clipboard/keychain/TCC/window-server stay denied): {}",
+            svcs.join(" ")
+        ));
     }
     // Clipboard / window server / security daemons stay denied in the baseline.
     rule_name(&mut p, "deny", "com.apple.pasteboard.1");
@@ -1035,6 +1057,8 @@ mod tests {
             shared_caches: vec![],
             narrow: vec![narrow.clone()],
             narrow_rebind: vec![narrow],
+            mach: vec![],
+            mach_prefixes: vec![],
             env_extra: vec![("BOXPI_TEST".into(), "1".into())],
             rw: vec![rw],
             auto_rw: vec![],
@@ -1157,6 +1181,35 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.contains("overlay-persist mapped to dir-persist")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn app_mach_grants_emit_lookup_rules_before_hard_denies() {
+        let d = scratch("mach-svc");
+        let mut spec = test_spec(&d, HomeMode::OverlayPersist, Net::Off, Display::Off);
+        spec.mask_read_dirs.clear();
+        spec.mach = vec!["com.apple.CoreSimulator.CoreSimulatorService".into()];
+        spec.mach_prefixes = vec!["com.apple.dt.".into()];
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(profile.contains(
+            "(allow mach-lookup (global-name \"com.apple.CoreSimulator.CoreSimulatorService\"))"
+        ));
+        assert!(profile.contains("(allow mach-lookup (global-name-prefix \"com.apple.dt.\"))"));
+        // Hard denies come after the app grants (last match wins).
+        let allow_pos = profile
+            .find("com.apple.CoreSimulator.CoreSimulatorService")
+            .unwrap();
+        let deny_pos = profile
+            .find("(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))")
+            .unwrap();
+        assert!(allow_pos < deny_pos, "hard deny must be re-asserted after app grants");
+        assert!(c
+            .notes
+            .iter()
+            .any(|n| n.contains("mach-lookup granted by the app patch")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

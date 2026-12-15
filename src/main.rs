@@ -5,6 +5,7 @@ use std::path::PathBuf;
 mod backend;
 mod doctor;
 mod envs;
+mod learn;
 mod policy;
 mod portals;
 mod probe;
@@ -34,6 +35,7 @@ fn dispatch(args: &[OsString]) -> Result<i32, String> {
         .unwrap_or_default();
     match cmd.as_str() {
         "run" => cmd_run(&args[1..]),
+        "learn" => cmd_learn(&args[1..]),
         "probe" => probe::run(&args[1..]),
         "doctor" => doctor::run(),
         "du" => cmd_du(),
@@ -54,12 +56,13 @@ boxpi — policy compiler + launcher for bubblewrap (Linux) / seatbelt (macOS) s
 
 usage:
   boxpi run <profile> [options] -- <command...>  run inside the sandbox
+  boxpi learn <profile> [options] -- <command...> run once, suggest apps/<app>.toml grants
   boxpi probe [<profile>] [--name K]             boundary self-test (red/green table)
   boxpi doctor                                   dependency / capability probe
   boxpi du                                       size of every persist key
   boxpi forget <key>                             delete a key's upper/home
 
-run options:
+run / learn options:
   --name K         persist key (default: basename of the command)
   --app NAME       apply compatibility patch apps/NAME.toml (default: basename of the command)
   --ephemeral      force overlay-ephemeral (nothing persisted)
@@ -110,7 +113,7 @@ struct RunArgs {
     command: Vec<OsString>,
 }
 
-fn parse_run(args: &[OsString]) -> Result<RunArgs, String> {
+fn parse_run(args: &[OsString], verb: &str) -> Result<RunArgs, String> {
     let mut profile: Option<String> = None;
     let mut key = None;
     let mut app = None;
@@ -282,9 +285,12 @@ fn parse_run(args: &[OsString]) -> Result<RunArgs, String> {
     }
     let command: Vec<OsString> = args[i..].to_vec();
     if command.is_empty() {
-        return Err("missing command: boxpi run <profile> -- <command...>".into());
+        return Err(format!(
+            "missing command: boxpi {verb} <profile> -- <command...>"
+        ));
     }
-    let profile = profile.ok_or("missing profile: boxpi run <profile> -- <command...>")?;
+    let profile =
+        profile.ok_or_else(|| format!("missing profile: boxpi {verb} <profile> -- <command...>"))?;
     Ok(RunArgs { profile, key, app, ov, dry_run, log, quiet, command })
 }
 
@@ -702,7 +708,15 @@ fn wait_monitored(
 }
 
 fn cmd_run(args: &[OsString]) -> Result<i32, String> {
-    let ra = parse_run(args)?;
+    run_command(args, false)
+}
+
+fn cmd_learn(args: &[OsString]) -> Result<i32, String> {
+    run_command(args, true)
+}
+
+fn run_command(args: &[OsString], learn_mode: bool) -> Result<i32, String> {
+    let ra = parse_run(args, if learn_mode { "learn" } else { "run" })?;
 
     // Idempotent: calling boxpi again from inside the box (a shell alias, or an
     // agent invoking pi which invokes boxpi) must not stack a second sandbox --
@@ -796,6 +810,31 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
         return Ok(0);
     }
 
+    // ---- learn: observe under the *unchanged* policy ----------------------
+    #[cfg(target_os = "macos")]
+    let learn_private_home = if learn_mode {
+        let p = if spec.home == HomeMode::OverlayEphemeral {
+            dirs.root.join("ephemeral-home")
+        } else {
+            dirs.apphome.clone()
+        };
+        Some((p.clone(), learn::snapshot_home(&p)))
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let deny_trace = if learn_mode {
+        match learn::MacDenyTrace::start() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("boxpi learn: Seatbelt denial trace unavailable: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // fds were parked (fixed number, CLOEXEC cleared) during compile
     #[cfg(target_os = "macos")]
     let fg_guard = SavedForeground::save();
@@ -812,6 +851,12 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
             return Err(format!("starting {}: {e}", compiled.program.display()));
         }
     };
+    #[cfg(target_os = "macos")]
+    let pid_sampler = if learn_mode {
+        Some(learn::PidSampler::start(child.id() as i32))
+    } else {
+        None
+    };
     let code = match wait_monitored(&mut child, &spec, &dirs) {
         Ok(code) => code,
         Err(e) => {
@@ -821,6 +866,29 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
     };
     #[cfg(target_os = "macos")]
     drop(fg_guard);
+    #[cfg(target_os = "macos")]
+    let learn_trace = if learn_mode {
+        let pids = pid_sampler.map(|s| s.stop()).unwrap_or_default();
+        let lines = deny_trace.map(|t| t.stop()).unwrap_or_default();
+        let denials = learn::parse_denials(&lines, &pids);
+        // Snapshot the private HOME before cleanup() wipes ephemeral-home.
+        let mut shadows = Vec::new();
+        if let Some((ph, before)) = learn_private_home {
+            if matches!(effective_home.as_str(), "dir-persist" | "ephemeral-home") {
+                let after = learn::snapshot_home(&ph);
+                shadows = learn::shadows_after(&spec.host_home, &before, &after, &spec);
+            }
+        }
+        Some((denials, pids.len(), shadows))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let learn_trace: Option<(Vec<learn::Denial>, usize, Vec<learn::Shadow>)> = if learn_mode {
+        Some((Vec::new(), 0, Vec::new()))
+    } else {
+        None
+    };
     compiled.cleanup();
 
     // Turn "your state silently went into the upper" into a visible hint.
@@ -877,6 +945,18 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
         if let Err(e) = state::write_log(&entry) {
             eprintln!("boxpi: failed to write the audit log: {e}");
         }
+    }
+
+    if let Some((denials, pids_seen, shadows)) = learn_trace {
+        let mut report = learn::analyze(&spec, &denials);
+        report.denials_seen = denials.len();
+        report.pids_seen = pids_seen;
+        report.shadows = shadows;
+        #[cfg(not(target_os = "macos"))]
+        if effective_home == "overlay-persist" {
+            report.upper_writes = state::upper_top(&dirs.upper, 8);
+        }
+        learn::print_report(&report, &app_name, &spec.profile, code);
     }
     Ok(code)
 }

@@ -16,11 +16,11 @@ English | [中文](boundary.zh.md)
 | D-Bus | **masked entirely by default**; `dbus = "portals"` goes through an interface-level `xdg-dbus-proxy` allowlist |
 | Graphics | **Wayland only**; when X is needed, a **nested Xwayland** runs inside the box |
 | Network | **host by default**; `--net none` is a manual downgrade |
-| Shape | **CLI only** (`boxpi run/probe/doctor/du/forget`), no GUI, no tray |
+| Shape | **CLI only** (`boxpi run/learn/probe/doctor/du/forget`), no GUI, no tray |
 | Backend | **`bwrap` on Linux, `seatbelt` (`sandbox-exec`) on macOS**; both compile the same `Spec`, backend differences fail closed and print notes (`Compiled.notes`) |
 | Containers | **no podman/docker for agent/untrusted** (the socket is never granted, see §5) |
-| Per-app override | `apps/<program>.toml` is a **compatibility patch**: `passthrough`/`ro`/`rw`/`devices`/`env` add only; explicit `rw`/`passthrough`/`ro` cannot grant `/`, `$HOME`, an ancestor of `$HOME` or shared temp/system roots; nested `ro`/`rw` are depth-ordered (more specific wins); `narrow` must name an actually-masked regular file, give a `reason`, and never unmask identity/credential trees (hard blacklist) |
-| Division of labour | profile = security posture (constant, human-reviewed); app = compatibility (linear, mechanically derivable, later generatable by `learn`) |
+| Per-app override | `apps/<program>.toml` is a **compatibility patch**: `passthrough`/`ro`/`rw`/`devices`/`env`/`mach`/`mach_prefixes` add only; explicit `rw`/`passthrough`/`ro` cannot grant `/`, `$HOME`, an ancestor of `$HOME` or shared temp/system roots; nested `ro`/`rw` are depth-ordered (more specific wins); `narrow` must name an actually-masked regular file, give a `reason`, and never unmask identity/credential trees (hard blacklist); `mach`/`mach_prefixes` (macOS) never grant clipboard/keychain/TCC/window-server services (hard blacklist) |
+| Division of labour | profile = security posture (constant, human-reviewed); app = compatibility (linear, mechanically derivable; `boxpi learn` suggests entries for human review) |
 | Package caches | `cache = "shared"` makes an explicit allowlist of package-manager caches host-writable before masks (not all of `~/.cache`); default is `private` |
 | Non-goals | no daemon, no setuid, no FUSE/LD_PRELOAD/ptrace fake isolation, no general-purpose sandbox DSL, no GUI, no packaging |
 
@@ -252,6 +252,20 @@ as `/tmp`, `/var/tmp`, `/var/folders`, `/dev`, `/proc`, `/run`, `/sys`,
 `/private/tmp`, `/private/var/tmp`, `/private/var/folders`. `ro` is guarded too
 because it would hide the sandbox HOME. The check is applied to both raw and
 expanded paths before compilation.
+
+`mach` / `mach_prefixes` (macOS only, app scope) follow the same "add only,
+fail closed" shape: names must match `[A-Za-z0-9._@-]` (the SBPL profile is
+generated text, so a name that could inject rules is refused), the hard
+blacklist (`com.apple.pasteboard.1`, `com.apple.securityd*`,
+`com.apple.windowserver.active`, `com.apple.TCC*`, `com.apple.authd`,
+`com.apple.system.loginwindow`, `com.apple.system.DirectoryService`) is never
+grantable, a prefix that would cover a blacklisted service is refused, and the
+emitted allow rules sit **before** the baseline denies so the hard denies remain
+last-match-wins. Grants are printed in the launch summary and noted in
+`Compiled.notes`. Seatbelt refuses nested `sandbox_apply` for every sandboxed
+process, so tools that run their own inner `sandbox-exec` (Xcode's package
+resolution / `xcodebuild` graph resolution) still fail inside the box — that is
+a platform limit (same class as A16), not a missing grant.
 
 Six constraints on `narrow` (any one missing = fail closed):
 
@@ -758,7 +772,7 @@ separate Apple M1 machine).
 | seccomp std/strict | done | hand-written cBPF, no libseccomp dependency |
 | passthrough / narrow (+ hard blacklist) / env | done | order and constraints in §6.6 |
 | upper growth hint at exit | done | makes silent divergence visible |
-| `boxpi learn` (derive apps automatically) | **not implemented** | next step |
+| `boxpi learn` (suggest apps/*.toml from a run) | done | macOS: Seatbelt denials via unified log filtered to the payload process group (write→`rw`, non-hard masked read→`narrow`, hard secrets/mask writes/backend gaps/profile-level separated) + private-HOME before/after snapshot for host paths shadowed in-box; Linux: overlay-upper writes only (no deny log). Prints suggestions only — never edits profiles/app files and never relaxes the sandbox to observe |
 | probe / doctor / du / forget / audit log | done | |
 | `audio` output-only mode | **not implemented** | A4 |
 | seatbelt backend | done | macOS: SBPL deny-default profile, private dir-persist/ephemeral HOME with host grants + read-only toolchain view, mask/exec/rw/passthrough/ro/narrow/shared-cache mapping, macOS secret/exec masks, container-socket file+Unix-network denies, env allowlist via env -i, GPU (IOKit + MTLCompilerService) and display (WindowServer + GUI/LaunchServices bootstrap) mapping with pasteboard/securityd/TCC denied, browser profile with Firefox inner sandbox disabled, AppKit GUI/screenshot probe, rlimits + sampled watchdog; Linux-only axes print notes |

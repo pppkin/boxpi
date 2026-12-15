@@ -14,11 +14,11 @@
 | D-Bus | **默认完全屏蔽**；`dbus = "portals"` 走 `xdg-dbus-proxy` 的接口级白名单 |
 | 图形 | **只做 Wayland**；需要 X 时在盒内起**嵌套 Xwayland** |
 | 网络 | **默认 host**；`--net none` 是手动降级 |
-| 形态 | **只做 CLI**（`boxpi run/probe/doctor/du/forget`），无 GUI、无托盘 |
+| 形态 | **只做 CLI**（`boxpi run/learn/probe/doctor/du/forget`），无 GUI、无托盘 |
 | 后端 | **Linux 用 `bwrap`，macOS 用 `seatbelt`（`sandbox-exec`）**；两者编译同一份 `Spec`，差异必须 fail closed 并在 `Compiled.notes` 打印 |
 | 容器 | **agent/untrusted 不给 podman/docker**（socket 永不放行，见 §5） |
-| per-app 覆盖 | `apps/<program>.toml` 是**兼容性补丁**：`passthrough`/`ro`/`rw`/`devices`/`env` 只增；嵌套 `ro`/`rw` 按路径深度排序（更具体者生效）；`narrow` 必须指向已存在、确实被掩蔽的普通文件并给 `reason`；身份/凭据目录树（硬黑名单）永不可解封 |
-| profile 与 app 的分工 | profile = 安全姿态（常数、人 review）；app = 兼容性（线性、机械可推导、以后可由 `learn` 生成） |
+| per-app 覆盖 | `apps/<program>.toml` 是**兼容性补丁**：`passthrough`/`ro`/`rw`/`devices`/`env`/`mach`/`mach_prefixes` 只增；嵌套 `ro`/`rw` 按路径深度排序（更具体者生效）；`narrow` 必须指向已存在、确实被掩蔽的普通文件并给 `reason`；身份/凭据目录树（硬黑名单）永不可解封；`mach`/`mach_prefixes`（macOS）永不授予剪贴板/钥匙串/TCC/window server 服务（硬黑名单） |
+| profile 与 app 的分工 | profile = 安全姿态（常数、人 review）；app = 兼容性（线性、机械可推导；`boxpi learn` 从运行推导建议供人 review） |
 | 非目标 | 无 daemon、无 setuid、无 FUSE/LD_PRELOAD/ptrace 假隔离、无通用沙盒 DSL、无 GUI、无打包 |
 
 ## 1. 威胁模型
@@ -639,7 +639,7 @@ xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位
 | seccomp std/strict | 已实现 | 手写 cBPF，无 libseccomp 依赖 |
 | passthrough / narrow(+硬黑名单) / env | 已实现 | 顺序与约束见 §6.6 |
 | 退出时 upper 增量提示 | 已实现 | 把静默分裂变可见 |
-| `boxpi learn`（自动推导 apps） | **未实现** | 下一步 |
+| `boxpi learn`（从一次运行推导 apps/*.toml 建议） | 已实现 | macOS：统一日志里的 Seatbelt 拒绝按 payload 进程组过滤后分类（写→`rw`，非硬掩蔽读→`narrow`，硬机密/掩蔽写入/后端缺口/profile 级能力分开列出）+ 私有 HOME 前后快照报告被盒内私建同名路径遮蔽的宿主路径；Linux：只报告 overlay upper 写入（无拒绝日志）。只打印建议——永不改 profile/app 文件，也永不为观察而放宽沙盒 |
 | probe / doctor / du / forget / 审计日志 | 已实现 | |
 | `audio` 仅输出模式 | **未实现** | A4 |
 | seatbelt 后端 | 已实现 | macOS：SBPL deny-default profile、私有 dir-persist/ephemeral HOME（含宿主授权 symlink 与只读工具链视图）、mask/exec/rw/passthrough/ro/narrow/共享缓存映射、macOS 机密与执行面掩蔽、容器 socket 文件+Unix 网络双层拒绝、env -i 白名单、GPU（IOKit + MTLCompilerService）与 display（WindowServer + GUI/LaunchServices 启动，pasteboard/securityd/TCC 仍拒绝）映射、browser 档关闭 Firefox 内层沙盒、AppKit GUI/截图探针、rlimit + 采样 watchdog；Linux 专属能力打印 note |
