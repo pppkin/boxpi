@@ -78,7 +78,26 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     }
     let ov = Overrides::default();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let spec = policy::resolve(&profile_name, &profile, None, &key, command, cwd, &ov)?;
+    let mut spec = policy::resolve(&profile_name, &profile, None, &key, command, cwd, &ov)?;
+    #[cfg(target_os = "macos")]
+    {
+        // Tell the in-box checker what rlimits the host is about to apply so
+        // the probe can prove they actually arrived across exec.
+        let nproc = if spec.tasks_max > 0 {
+            policy::macos_nproc_limit(&spec)
+        } else {
+            0
+        };
+        for (flag, val) in [
+            ("--expect-fsize", spec.fsize),
+            ("--expect-nofile", spec.nofile),
+            ("--expect-cpu", spec.cpu_time),
+            ("--expect-nproc", nproc),
+        ] {
+            spec.command.push(flag.into());
+            spec.command.push(val.to_string().into());
+        }
+    }
 
     if std::env::var_os("BOXPI_SCOPED").is_none() {
         if let Some(err) = crate::enter_scope(&spec) {
@@ -89,10 +108,6 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
 
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
     let _lock = state::lock(&spec.key)?;
-    #[cfg(target_os = "linux")]
-    let mut spec = spec;
-    #[cfg(not(target_os = "linux"))]
-    let spec = spec;
     #[cfg(target_os = "linux")]
     if spec.home == HomeMode::OverlayPersist
         && !backend::bwrap::overlay_works(&spec.host_home, &dirs.upper, &dirs.work)
@@ -120,6 +135,7 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
         cmd.env_clear();
     }
     cmd.args(&compiled.args);
+    crate::apply_rlimits(&mut cmd, &spec);
     let status = match cmd.status() {
         Ok(s) => s,
         Err(e) => {
@@ -188,6 +204,7 @@ fn gpu_smoke_once(
         cmd.env_clear();
     }
     cmd.args(&compiled.args);
+    crate::apply_rlimits(&mut cmd, &spec);
     let out = cmd
         .output()
         .map_err(|e| format!("starting {}: {e}", compiled.program.display()))?;
@@ -269,6 +286,7 @@ fn macos_gui_once(
         cmd.env_clear();
     }
     cmd.args(&compiled.args);
+    crate::apply_rlimits(&mut cmd, &spec);
     let out = cmd
         .output()
         .map_err(|e| format!("starting {}: {e}", compiled.program.display()))?;
@@ -422,7 +440,7 @@ fn check_limits(spec: &policy::Spec) {
         return;
     }
     println!(
-        "INFO  cgroup resource limits              not enforced on macOS (Linux systemd-only; rlimits still applied)"
+        "INFO  macOS resource limits               cgroup mem/tasks/cpu not available; RLIMIT_* + sampled RSS/tmp watchdog apply (checked in-box)"
     );
 }
 
@@ -699,12 +717,32 @@ fn macos_batch(args: &[OsString]) -> Result<i32, String> {
     let mut host_home = policy::home_dir();
     let mut state_root = state::state_root();
     let mut host_port: Option<u16> = None;
+    let mut expect_fsize = 0u64;
+    let mut expect_nofile = 0u64;
+    let mut expect_cpu = 0u64;
+    let mut expect_nproc = 0u64;
     let mut i = 0;
     while i < args.len() {
         let s = args[i].to_string_lossy().to_string();
         match s.as_str() {
             "--net-off" => expect_net_off = true,
             "--dbus-portals" => expect_portals = true,
+            "--expect-fsize" => {
+                i += 1;
+                expect_fsize = args.get(i).and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
+            }
+            "--expect-nofile" => {
+                i += 1;
+                expect_nofile = args.get(i).and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
+            }
+            "--expect-cpu" => {
+                i += 1;
+                expect_cpu = args.get(i).and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
+            }
+            "--expect-nproc" => {
+                i += 1;
+                expect_nproc = args.get(i).and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
+            }
             "--host-home" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -924,6 +962,58 @@ fn macos_batch(args: &[OsString]) -> Result<i32, String> {
         std::env::var_os("SSH_AUTH_SOCK").is_none(),
         "",
     );
+    c.check(
+        "CFFIXED_USER_HOME matches HOME",
+        std::env::var("CFFIXED_USER_HOME").ok() == std::env::var("HOME").ok(),
+        &std::env::var("CFFIXED_USER_HOME").unwrap_or_else(|_| "-".into()),
+    );
+
+    // --- rlimits (set in the host pre_exec before sandbox-exec) ------------
+    let rl = |res: libc::c_int| -> (u64, u64) {
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if unsafe { libc::getrlimit(res, &mut r) } == 0 {
+            (r.rlim_cur, r.rlim_max)
+        } else {
+            (u64::MAX, u64::MAX)
+        }
+    };
+    let (core_cur, _) = rl(libc::RLIMIT_CORE);
+    c.check("rlimit CORE=0", core_cur == 0, &format!("{core_cur}"));
+    if expect_fsize > 0 {
+        let (cur, _) = rl(libc::RLIMIT_FSIZE);
+        c.check(
+            "rlimit FSIZE",
+            cur == expect_fsize,
+            &format!("{cur} (expected {expect_fsize})"),
+        );
+    }
+    if expect_nofile > 0 {
+        let (cur, _) = rl(libc::RLIMIT_NOFILE);
+        c.check(
+            "rlimit NOFILE",
+            cur == expect_nofile,
+            &format!("{cur} (expected {expect_nofile})"),
+        );
+    }
+    if expect_cpu > 0 {
+        let (cur, _) = rl(libc::RLIMIT_CPU);
+        c.check(
+            "rlimit CPU",
+            cur == expect_cpu,
+            &format!("{cur}s (expected {expect_cpu}s)"),
+        );
+    }
+    if expect_nproc > 0 {
+        let (cur, _) = rl(libc::RLIMIT_NPROC);
+        // The host user's process count changes by 1-2 between the host-side
+        // estimate and the in-box check (`ps` itself), so allow a small drift.
+        let ok = cur > 0 && cur != u64::MAX && cur.abs_diff(expect_nproc) <= 32;
+        c.check(
+            "rlimit NPROC",
+            ok,
+            &format!("{cur} (expected ~{expect_nproc}, per-UID baseline + tasks_max)"),
+        );
+    }
 
     // --- network ----------------------------------------------------------
     if let Some(port) = host_port {

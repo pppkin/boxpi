@@ -43,6 +43,21 @@ fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Per-user Darwin temp dir (`confstr(_CS_DARWIN_USER_TEMP_DIR)`); Foundation
+/// and system tools ignore `$TMPDIR` and use this path directly.
+#[cfg(target_os = "macos")]
+fn darwin_user_temp_dir() -> Option<PathBuf> {
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    let n = unsafe {
+        libc::confstr(65537, buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+    };
+    if n == 0 || n > buf.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[..n - 1]).ok()?;
+    Some(PathBuf::from(s))
+}
+
 fn sbpl_str(p: &Path) -> String {
     let s = p.to_string_lossy();
     let mut out = String::with_capacity(s.len() + 2);
@@ -80,10 +95,16 @@ fn rule(dst: &mut String, action: &str, filt: &str, p: &Path) {
 }
 
 fn rule_name(dst: &mut String, action: &str, service: &str) {
+    rule_name_filter(dst, &format!("{action} mach-lookup"), "global-name", service);
+}
+
+fn rule_name_filter(dst: &mut String, op: &str, filt: &str, name: &str) {
     dst.push('(');
-    dst.push_str(action);
-    dst.push_str(" mach-lookup (global-name \"");
-    dst.push_str(service);
+    dst.push_str(op);
+    dst.push_str(" (");
+    dst.push_str(filt);
+    dst.push_str(" \"");
+    dst.push_str(name);
     dst.push_str("\"))\n");
 }
 
@@ -291,24 +312,22 @@ fn mirror_in_private(host_home: &Path, private_home: Option<&Path>, p: &Path) ->
     Some(home.join(rel))
 }
 
-fn append_secret_masks(p: &mut String, spec: &Spec, host_home: &Path, private_home: Option<&Path>) {
+fn append_secret_masks(p: &mut String, spec: &Spec, _host_home: &Path) {
+    // Secrets are denied at their *host* paths only. A private HOME is a fresh
+    // sandbox-owned tree: denying the same relative path there would stop an
+    // app from creating its own (sandbox-local) profile/cache inside
+    // `$HOME/Library/...`, which is safe and is how macOS apps work. Any
+    // symlink from the private HOME to a host secret still resolves to the host
+    // path and is denied by the rule below.
     for d in &spec.mask_read_dirs {
         let d = canonical(d);
         rule(p, "deny file-read*", "subpath", &d);
         rule(p, "deny file-write*", "subpath", &d);
-        if let Some(m) = mirror_in_private(host_home, private_home, &d) {
-            rule(p, "deny file-read*", "subpath", &m);
-            rule(p, "deny file-write*", "subpath", &m);
-        }
     }
     for f in &spec.mask_read_files {
         let f = canonical(f);
         rule(p, "deny file-read*", "literal", &f);
         rule(p, "deny file-write*", "literal", &f);
-        if let Some(m) = mirror_in_private(host_home, private_home, &f) {
-            rule(p, "deny file-read*", "literal", &m);
-            rule(p, "deny file-write*", "literal", &m);
-        }
     }
 }
 
@@ -461,13 +480,72 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
             spec.display.label()
         ));
     }
-    if spec.mem_max > 0 || spec.tasks_max > 0 || spec.cpu_quota > 0 || spec.tmpfs_size > 0 {
-        notes.push(
-            "resource limits: mem/tasks/cpu/tmpfs are Linux systemd/bwrap-only and not enforced on \
-             macOS (RLIMIT_CORE=0 / RLIMIT_FSIZE / RLIMIT_NOFILE still apply)"
-                .to_string(),
-        );
+    {
+        let mut enforced: Vec<String> = vec!["RLIMIT_CORE=0".into()];
+        if spec.fsize > 0 {
+            enforced.push(format!("RLIMIT_FSIZE={}M", spec.fsize / 1024 / 1024));
+        }
+        if spec.nofile > 0 {
+            enforced.push(format!("RLIMIT_NOFILE={}", spec.nofile));
+        }
+        if spec.cpu_time > 0 {
+            enforced.push(format!("RLIMIT_CPU={}s per process", spec.cpu_time));
+        }
+        if spec.tasks_max > 0 {
+            let base = crate::policy::macos_user_process_count();
+            let nproc = crate::policy::macos_nproc_limit(spec);
+            enforced.push(format!(
+                "RLIMIT_NPROC={} ({base} host user processes + tasks_max {}, per-UID)",
+                nproc, spec.tasks_max
+            ));
+        }
+        if spec.mem_max > 0 {
+            enforced.push(format!(
+                "mem_max={}M (sampled parent watchdog on descendant RSS; RLIMIT_AS/DATA EINVAL on this macOS)",
+                spec.mem_max / 1024 / 1024
+            ));
+        }
+        if spec.tmpfs_size > 0 {
+            enforced.push(format!(
+                "tmpfs_size={}M (sampled watchdog on private tmp{} ; no filesystem quota)",
+                spec.tmpfs_size / 1024 / 1024,
+                if spec.home == HomeMode::OverlayEphemeral {
+                    " + ephemeral HOME"
+                } else {
+                    ""
+                }
+            ));
+        }
+        let mut missing: Vec<String> = Vec::new();
+        if spec.cpu_quota > 0 {
+            missing.push(format!("cpu_quota={}% (systemd-only)", spec.cpu_quota));
+        }
+        if missing.is_empty() {
+            notes.push(format!("macOS resource limits: {}", enforced.join(", ")));
+        } else {
+            notes.push(format!(
+                "macOS resource limits: {}; NOT enforced: {}",
+                enforced.join(", "),
+                missing.join(", ")
+            ));
+        }
     }
+
+    let program_name = spec
+        .command
+        .first()
+        .and_then(|c| Path::new(c).file_name())
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let untrusted_profile = spec.profile == "untrusted";
+    let browser_like = spec.profile == "browser"
+        || (!untrusted_profile
+            && ["firefox", "chromium", "chrome", "brave", "safari", "msedge"]
+                .iter()
+                .any(|n| program_name.contains(n)));
+    // LaunchServices/AppKit bootstrap is what lets real GUI apps and headless
+    // browsers register. It is never granted to the `untrusted` profile.
+    let allow_gui_services = (spec.display != Display::Off && !untrusted_profile) || browser_like;
 
     // ---- profile ----------------------------------------------------------
     let mut p = String::new();
@@ -500,10 +578,75 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     rule_name(&mut p, "deny", "com.apple.pasteboard.1");
     rule_name(&mut p, "deny", "com.apple.windowserver.active");
     rule_name(&mut p, "deny", "com.apple.securityd");
+    // macOS GUI / AppKit / LaunchServices services. These are required for
+    // AppKit windows, fonts, notifications and for Firefox/Chromium to even
+    // start headless (they register with LaunchServices before entering
+    // headless mode). Pasteboard / securityd / TCC remain explicitly denied.
+    let gui_services = [
+        "com.apple.lsd.mapdb",
+        "com.apple.lsd.modifydb",
+        "com.apple.coreservices.launchservicesd",
+        "com.apple.CoreServices.coreservicesd",
+        "com.apple.coreservices.appleevents",
+        "com.apple.hiservices-xpcservice",
+        "com.apple.bsd.dirhelper",
+        "com.apple.system.notification_center",
+        "com.apple.distributed_notifications@Uv3",
+        "com.apple.distributed_notifications@1v3",
+        "com.apple.CARenderServer",
+        "com.apple.windowmanager.server",
+        "com.apple.windowmanager.dragserver",
+        "com.apple.dock.fullscreen",
+        "com.apple.dock.server",
+        "com.apple.window_proxies",
+        "com.apple.MenuBarAgent.systemservices",
+        "com.apple.fonts",
+        "com.apple.FontObjectsServer",
+        "com.apple.FontRegistry.FontRegistryUIAgent",
+        "com.apple.iconservices",
+        "com.apple.iconservices.store",
+        "com.apple.coreservices.sharedfilelistd.xpc",
+    ];
     if spec.display != Display::Off {
         // macOS equivalent of a display server: a WindowServer client connection.
         // Pasteboard remains denied above; TCC still governs desktop capture.
         rule_name(&mut p, "allow", "com.apple.windowserver.active");
+    }
+    if spec.display != Display::Off || browser_like {
+        p.push_str("(allow user-preference-read)\n");
+    }
+    if allow_gui_services {
+        for svc in gui_services {
+            rule_name(&mut p, "allow", svc);
+        }
+        notes.push(
+            "macOS GUI: LaunchServices/AppKit registration services are allowed (host app launch via open/NSWorkspace still fails closed because RunningBoard/launch helpers stay denied; pasteboard/securityd/TCC remain denied; A16)"
+                .to_string(),
+        );
+    } else if untrusted_profile && spec.display != Display::Off {
+        notes.push(
+            "macOS untrusted: LaunchServices/AppKit bootstrap services remain denied even with a display override; GUI apps that require registration may fail (fail-closed)"
+                .to_string(),
+        );
+    }
+    if browser_like {
+        // Browsers need their own XPC name prefixes and an embedded WebKit
+        // service namespace; this is profile/command-scoped (A16).
+        for prefix in [
+            "org.mozilla.",
+            "org.chromium.",
+            "com.google.Chrome.",
+            "com.google.Chrome.helper.",
+            "com.brave.Browser.",
+            "com.apple.WebKit.",
+        ] {
+            rule_name_filter(&mut p, "allow mach-lookup", "global-name-prefix", prefix);
+            rule_name_filter(&mut p, "allow mach-lookup", "local-name-prefix", prefix);
+            rule_name_filter(&mut p, "allow mach-register", "global-name-prefix", prefix);
+            rule_name_filter(&mut p, "allow mach-register", "local-name-prefix", prefix);
+        }
+        rule_name_filter(&mut p, "allow mach-lookup", "local-name-prefix", "Mozilla_");
+        rule_name_filter(&mut p, "allow mach-register", "local-name-prefix", "Mozilla_");
     }
 
     if spec.audio == Audio::Full {
@@ -513,6 +656,8 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
             "com.apple.audio.AudioComponentRegistrar",
             "com.apple.audio.AudioQueueServer",
             "com.apple.audio.SystemSoundServer",
+            "com.apple.coremedia.videodecoder",
+            "com.apple.coremedia.audiodecoder",
         ] {
             rule_name(&mut p, "allow", svc);
         }
@@ -531,7 +676,26 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
             rule_name(&mut p, "allow", "com.apple.MTLCompilerService");
         }
         if spec.input != Input::Off {
-            p.push_str("; input grant (HID via IOKit)\n");
+            // Seatbelt has no joystick-vs-keyboard distinction here: the
+            // IOKit grant covers all HID devices. Say so in the profile and in
+            // the launch summary rather than implying `joystick` is narrow.
+            p.push_str("; input grant: IOKit open (macOS cannot distinguish joystick from all HID)\n");
+            for svc in [
+                "com.apple.iohideventsystem",
+                "com.apple.backboard.hid-services.xpc",
+            ] {
+                rule_name(&mut p, "allow", svc);
+            }
+            notes.push(
+                "macOS input: Seatbelt cannot split joystick from keyboard/mouse; `input = joystick` grants broad IOKit HID access (same as `all` on macOS)"
+                    .to_string(),
+            );
+        }
+        if !spec.devices.is_empty() {
+            notes.push(
+                "macOS devices: IOKit open is granted broadly for the requested device classes (no per-class DRM/HID filter in Seatbelt)"
+                    .to_string(),
+            );
         }
     }
 
@@ -564,6 +728,24 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         rule(&mut p, "allow file-write*", "literal", &mdns);
         rule(&mut p, "allow network-outbound", "literal", &mdns);
     }
+    // macOS Foundation atomic writes (NSDataWritingAtomic -> NSIRD_* under
+    // TemporaryItems), mktemp, xcrun and several system tools use the
+    // per-user Darwin temp dir from confstr(_CS_DARWIN_USER_TEMP_DIR) and
+    // ignore TMPDIR. Without this grant ordinary GUI/CLI apps fail with
+    // "Operation not permitted" even when writing to an allowed path.
+    if spec.home == HomeMode::OverlayEphemeral {
+        notes.push(
+            "macOS Darwin temp dir is not writable for overlay-ephemeral: TMPDIR is the private per-run dir (Foundation tools that ignore TMPDIR may fail; fail-closed)"
+                .to_string(),
+        );
+    } else if let Some(dtemp) = darwin_user_temp_dir() {
+        let dtemp = canonical(&dtemp);
+        rule(&mut p, "allow file-write*", "subpath", &dtemp);
+        notes.push(format!(
+            "macOS Darwin temp dir {} is writable (Foundation atomic writes/system tools ignore TMPDIR; shared per-user ephemeral dir, not cleaned by boxpi)",
+            dtemp.display()
+        ));
+    }
 
     // Host path grants: real binds (passthrough, shared caches, rw) and ro
     // views, emitted broad-to-narrow so the more specific path wins
@@ -594,7 +776,7 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     }
 
     // secret masks + exec surface (always after host grants)
-    append_secret_masks(&mut p, spec, &host_home, private_mask_home);
+    append_secret_masks(&mut p, spec, &host_home);
     append_exec_masks(&mut p, spec, &host_home, private_mask_home);
 
     // Hide boxpi's state directory (other apps' private homes/temp dirs and
@@ -613,12 +795,13 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         rule(&mut p, "allow file-write*", "subpath", d);
     }
 
-    // narrow: app-scoped unmasking (readable/writable inside the box). A target
-    // inside a wholly-masked directory also needs a literal allow after the
-    // mask; on macOS every narrow target gets one because the private HOME's
-    // symlink would otherwise land on the host path under the global write deny.
+    // narrow: a target that lives inside a masked parent must be allowed back
+    // as a literal after the parent deny (read+write, matching Linux's
+    // `narrow_rebind`). A narrow that merely removes an explicit file mask needs
+    // no extra rule: reads are already allowed globally and writes still come
+    // only from an explicit rw/narrow_rebind grant.
     let mut narrow_targets: Vec<PathBuf> = Vec::new();
-    for pth in spec.narrow.iter().chain(spec.narrow_rebind.iter()) {
+    for pth in &spec.narrow_rebind {
         let p = canonical(pth);
         if !narrow_targets.contains(&p) {
             narrow_targets.push(p);
@@ -681,6 +864,10 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         env.push((k.to_string(), v));
     };
     set(&mut env, "HOME", home_env.display().to_string());
+    // CoreFoundation/AppKit read CFFIXED_USER_HOME in preference to HOME when
+    // resolving NSHomeDirectory(); without it GUI apps ignore the private HOME
+    // and try to write into the real (denied) ~/Library.
+    set(&mut env, "CFFIXED_USER_HOME", home_env.display().to_string());
     set(&mut env, "TMPDIR", tmp.display().to_string());
     set(&mut env, "XDG_RUNTIME_DIR", run.display().to_string());
     if let Some(sock) = &dbus_socket {
@@ -688,6 +875,27 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
             &mut env,
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", sock.display()),
+        );
+    }
+    if browser_like {
+        // Firefox's own macOS Seatbelt sandbox cannot re-initialise inside our
+        // sandbox-exec (Seatbelt returns `forbidden-sandbox-reinit`). Disable
+        // the inner Firefox sandbox; the outer boxpi Seatbelt profile remains
+        // the boundary (see docs/boundary.md A16 for the tradeoff).
+        if program_name.contains("firefox") || spec.profile == "browser" {
+            for k in [
+                "MOZ_DISABLE_CONTENT_SANDBOX",
+                "MOZ_DISABLE_GPU_SANDBOX",
+                "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX",
+                "MOZ_DISABLE_RDD_SANDBOX",
+                "MOZ_DISABLE_UTILITY_SANDBOX",
+            ] {
+                set(&mut env, k, "1".to_string());
+            }
+        }
+        notes.push(
+            "macOS browser: Firefox inner sandbox is disabled via MOZ_DISABLE_* because Seatbelt forbids nested sandbox-init (outer boxpi Seatbelt profile remains the boundary)"
+                .to_string(),
         );
     }
     for (k, v) in &spec.env_extra {
@@ -777,11 +985,13 @@ mod tests {
             narrow_rebind: vec![narrow],
             env_extra: vec![("BOXPI_TEST".into(), "1".into())],
             rw: vec![rw],
+            auto_rw: vec![],
             host_home,
             uid: 501,
             mem_max: 0,
             tasks_max: 0,
             cpu_quota: 0,
+            cpu_time: 0,
             tmpfs_size: 0,
             fsize: 0,
             nofile: 64,
@@ -874,6 +1084,19 @@ mod tests {
         assert!(c.clear_env);
         let envs = args_strings(&c);
         assert!(envs.contains(&format!("HOME={}", canonical(&dirs.apphome).display())));
+        assert!(envs.contains(&format!(
+            "CFFIXED_USER_HOME={}",
+            canonical(&dirs.apphome).display()
+        )));
+        // A private HOME is sandbox-owned; secret masks must only deny the host path.
+        let private_ssh = canonical(&dirs.apphome).join(".ssh");
+        assert!(
+            !profile.contains(&format!(
+                "(deny file-read* (subpath \"{}\"))",
+                private_ssh.display()
+            )),
+            "secret masks must not be mirrored into the private HOME"
+        );
         assert!(envs.contains(&"BOXPI_INSIDE=1".to_string()));
         assert!(envs.contains(&"BOXPI_TEST=1".to_string()));
         // overlay-persist is mapped, never a writable real HOME
@@ -1112,6 +1335,10 @@ mod tests {
         assert!(profile
             .contains("(allow mach-lookup (global-name \"com.apple.windowserver.active\"))"));
         assert!(profile.contains("(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))"));
+        assert!(profile.contains(
+            "(allow mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))"
+        ));
+        assert!(profile.contains("(allow user-preference-read)"));
         let deny_pos = profile
             .find("(deny mach-lookup (global-name \"com.apple.windowserver.active\"))")
             .unwrap();
@@ -1143,6 +1370,71 @@ mod tests {
         assert!(profile
             .contains("(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))"));
         assert!(c.notes.iter().any(|n| n.contains("macOS GPU: IOKit")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn browser_profile_allows_extensions_and_disables_firefox_inner_sandbox() {
+        let d = scratch("browser");
+        let mut spec = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Off);
+        spec.profile = "browser".into();
+        spec.command = vec!["/Applications/Firefox.app/Contents/MacOS/firefox".into()];
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(profile.contains(
+            "(allow mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))"
+        ));
+        assert!(profile.contains("(allow mach-lookup (global-name-prefix \"org.mozilla.\"))"));
+        assert!(profile.contains("(allow mach-register (global-name-prefix \"org.mozilla.\"))"));
+        let envs = args_strings(&c);
+        assert!(envs.contains(&"MOZ_DISABLE_CONTENT_SANDBOX=1".to_string()));
+        assert!(envs.iter().any(|e| e.starts_with("MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1")));
+        assert!(c.notes.iter().any(|n| n.contains("Firefox inner sandbox is disabled")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn narrow_gets_write_only_when_it_rebinds_a_masked_parent() {
+        let d = scratch("narrow-write");
+        let mut spec = test_spec(&d, HomeMode::DirPersist, Net::Host, Display::Off);
+        let narrow = canonical(&spec.narrow[0]);
+        spec.narrow_rebind.clear();
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(!profile.contains(&format!(
+            "(allow file-write* (literal \"{}\"))",
+            narrow.display()
+        )));
+        // It is still readable via the global read allow, and not write-allowed.
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resource_notes_are_explicit_about_enforced_and_missing_limits() {
+        let d = scratch("limits");
+        let mut spec = test_spec(&d, HomeMode::OverlayEphemeral, Net::Off, Display::Off);
+        spec.profile = "untrusted".into();
+        spec.mem_max = 2 * 1024 * 1024 * 1024;
+        spec.tasks_max = 256;
+        spec.cpu_time = 600;
+        spec.tmpfs_size = 512 * 1024 * 1024;
+        spec.fsize = 1024 * 1024 * 1024;
+        spec.nofile = 1024;
+        let dirs = test_dirs(&d);
+        let c = compile(&spec, &dirs, &Runtime::default()).unwrap();
+        let note = c
+            .notes
+            .iter()
+            .find(|n| n.contains("macOS resource limits"))
+            .expect("resource note");
+        assert!(note.contains("RLIMIT_CPU=600s"));
+        assert!(note.contains("RLIMIT_NPROC="));
+        assert!(note.contains("mem_max=2048M"));
+        assert!(note.contains("tmpfs_size=512M"));
+        assert!(note.contains("RLIMIT_FSIZE=1024M"));
+        assert!(note.contains("RLIMIT_NOFILE=1024"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -19,8 +19,9 @@ English | [中文](boundary.zh.md)
 | Shape | **CLI only** (`boxpi run/probe/doctor/du/forget`), no GUI, no tray |
 | Backend | **`bwrap` on Linux, `seatbelt` (`sandbox-exec`) on macOS**; both compile the same `Spec`, backend differences fail closed and print notes (`Compiled.notes`) |
 | Containers | **no podman/docker for agent/untrusted** (the socket is never granted, see §5) |
-| Per-app override | `apps/<program>.toml` is a **compatibility patch**: `passthrough`/`ro`/`rw`/`devices`/`env` add only; nested `ro`/`rw` are depth-ordered (more specific wins); `narrow` unmasking must name a file and give a `reason`; identity material (hard blacklist) is never unmaskable |
+| Per-app override | `apps/<program>.toml` is a **compatibility patch**: `passthrough`/`ro`/`rw`/`devices`/`env` add only; explicit `rw`/`passthrough`/`ro` cannot grant `/`, `$HOME`, an ancestor of `$HOME` or shared temp/system roots; nested `ro`/`rw` are depth-ordered (more specific wins); `narrow` must name an actually-masked regular file, give a `reason`, and never unmask identity/credential trees (hard blacklist) |
 | Division of labour | profile = security posture (constant, human-reviewed); app = compatibility (linear, mechanically derivable, later generatable by `learn`) |
+| Package caches | `cache = "shared"` makes an explicit allowlist of package-manager caches host-writable before masks (not all of `~/.cache`); default is `private` |
 | Non-goals | no daemon, no setuid, no FUSE/LD_PRELOAD/ptrace fake isolation, no general-purpose sandbox DSL, no GUI, no packaging |
 
 ## 1. Threat model
@@ -32,8 +33,9 @@ login or next build ③ takes lateral control (dbus/systemd/X11/podman driving t
 host) ④ destroys something irreversibly.
 
 **Does not defend against**: kernel/driver 0-days, the user typing their password
-into the box, resource exhaustion (§6.7), "plant a payload inside the box and wait
-until you run it outside" (A6).
+into the box, "plant a payload inside the box and wait until you run it outside"
+(A6). Resource exhaustion (§6.7) is enforced by cgroups on Linux; on macOS it is
+best-effort (rlimits + a sampled parent watchdog, without a hard kernel quota).
 
 ## 2. Three axes
 
@@ -45,21 +47,27 @@ until you run it outside" (A6).
 
 ## 3. Invariants (the implementation must satisfy these)
 
-- **I1** The host filesystem is never written. The **only** host write entry
-  points are the `rw` grants in the policy (and the overlay upper, which lives on
-  the host but is not written by the sandbox directly).
-- **I2** Every path in `mask_read` has **empty content** inside the box (not
-  "does not exist").
+- **I1** The host filesystem is never written except through explicit writable
+  grants in the policy (`rw`, `passthrough`, `cache = "shared"` allowlist) and
+  platform plumbing (the Linux overlay upper; on macOS the non-ephemeral Darwin
+  per-user temp dir, while `overlay-ephemeral` runs get a private TMPDIR only).
+- **I2** Every path in `mask_read` is masked inside the box: on Linux its
+  content is **empty** (not absent); on macOS Seatbelt there is no blanking
+  primitive, so reads **and** writes fail with EPERM instead.
 - **I3** Undeclared capabilities are not granted; an unknown key in a policy file
   is a **fail-closed** error and exit.
-- **I4** argv order is fixed: `base ro-bind` → `$HOME overlay` → `passthrough` →
-  `secret masks` → `exec-surface masks` → `rw grants` → `devices` →
-  `runtime (XDG/dbus/wayland)` → `setenv` → `COMMAND`.
-  (`passthrough` must come **before** the masks, otherwise "share this whole
-  directory" cancels the single-file masks inside it; `rw` comes after the masks
-  and is meant for pure data directories.)
+- **I4** Order is fixed. Linux: `base ro-bind /` → `$HOME overlay` → host grants
+  (`passthrough` / `shared_caches` / `ro` / `rw`, sorted broad-to-narrow) →
+  `secret masks` → `exec-surface masks` → `narrow_rebind` → `devices` →
+  `runtime (XDG/dbus/wayland)` → `setenv` → `COMMAND`. macOS Seatbelt is
+  last-match-wins, with the same logical ordering: global read allow + global
+  write deny → host grants sorted broad-to-narrow → secret masks → exec masks →
+  key-private HOME/TMPDIR/RUN allow → `narrow_rebind` → container-socket denies.
+  Masks always win over broad grants; a narrower grant wins over a broader one.
 - **I5** Failures must be loud: `--dry-run` prints the full argv; launch prints
-  the effective boundary summary on stderr; `boxpi probe` re-checks every claim.
+  the effective boundary summary on stderr (including the actual `rw`, `auto rw`,
+  `passthrough`, `ro`, `narrow` and shared-cache paths); `boxpi probe` re-checks
+  every claim.
 - **I6** Mask side effects must be explained: if a masked path yields
   EACCES/EROFS, the launcher names it in the summary as "this is policy, not
   breakage".
@@ -71,6 +79,11 @@ until you run it outside" (A6).
 | secret unreadable | `--ro-bind-data 0 <file>` / `--tmpfs <dir>` | 0 bytes / empty dir | `mask_read` |
 | read as-is, write vanishes | `--overlay-src P --tmp-overlay P` | content normal, writes go to tmpfs | `mask_write` directories |
 | read as-is, write errors | `--ro-bind P P` | write → EROFS (loud) | `mask_write` files |
+
+macOS Seatbelt has no overlay or blanking primitive: `mask_read` and
+`mask_exec` are ordinary `deny file-read*` / `deny file-write*` rules (EPERM),
+and `ro` host views are read-allowed + write-denied rather than redirected to a
+tmpfs layer.
 
 Two measured dead ends (do not retry):
 
@@ -100,6 +113,13 @@ Two measured dead ends (do not retry):
 | `docker.sock` / podman socket | never bound (on this machine it is a symlink to `/run/podman/podman.sock`); `agent`/`untrusted` additionally mask `/run/podman`, `/run/docker*`, `~/.local/share/containers` |
 | host X11 socket | never bound by default |
 | network | `--unshare-all --share-net` (default); `--net none` drops `--share-net` |
+
+macOS mapping of the same boundary: `/` is readable via global
+`(allow file-read*)` and writes are globally denied; `$HOME` is a private
+sandbox-owned directory; private `TMPDIR`/`XDG_RUNTIME_DIR` live under the key's
+state dir; the per-user Darwin temp dir is writable for compatibility only on
+non-ephemeral runs; other keys' state dirs are denied; container sockets are
+denied at both the file and Unix-socket layers.
 
 ## 6. Three hard constraints of `$HOME = overlay-persist`
 
@@ -184,6 +204,35 @@ HOME under the same key, wiped at launch and removed after exit. Both mappings
 print a `degraded:` note in the launch summary. It **never** degrades to a
 writable real `$HOME`.
 
+In that private HOME, explicit host-home grants (`passthrough` / `ro` / `rw` /
+`narrow` / shared-cache dirs) are mirrored as symlinks at the same relative path
+(`$HOME/.pi -> /Users/x/.pi`), and a small read-only toolchain view
+(`~/.bashrc`, `~/.gitconfig`, `~/.rustup`, `~/.cargo/config.toml`, …) is linked
+in so compilers resolve. Pre-existing sandbox-local entries are moved aside to
+`<name>.boxpi-local`, never deleted. `CFFIXED_USER_HOME` equals the private
+HOME so CoreFoundation/AppKit do not fall back to the real `$HOME`. Because the
+private HOME is sandbox-owned, secret masks are applied to the **host** paths
+only; a symlink to a host secret still resolves to the denied host path, while
+an app may create its own `$HOME/Library/...` state.
+
+macOS GUI/browser compatibility is explicit and layered:
+
+- `display != "none"` grants `com.apple.windowserver.active`,
+  `user-preference-read`, fonts/icons/notifications and the LaunchServices/AppKit
+  bootstrap services; pasteboard and `securityd` remain explicitly denied, and
+  desktop capture is still governed by TCC.
+- `browser` (and browser-like commands in non-`untrusted` profiles) also get the
+  browser/WebKit mach name prefixes plus LaunchServices even when headless; the
+  Firefox inner sandbox is disabled with `MOZ_DISABLE_*` because Seatbelt
+  refuses nested sandbox-init. This is accepted gap **A16**.
+- The `untrusted` profile never receives LaunchServices/AppKit bootstrap
+  services, even with a display override (fail-closed).
+- GPU grants (`devices = gpu` / `gpu-render` / `nvidia`) enable
+  `(allow iokit-open)` and `com.apple.MTLCompilerService`; Metal compute and
+  offscreen rendering work without a display. `audio = full` maps to the
+  CoreAudio mach services; `input = joystick` cannot be narrowed below full
+  IOKit HID on macOS and the launch summary says so.
+
 ## 6.6 State ownership: `passthrough` and `narrow`
 
 The side effect of overlay is that **in-box state is invisible to the host**. For
@@ -197,15 +246,32 @@ not a security requirement, and must be handled explicitly:
 | `rw = ["~/Projects"]` | ordinary writable grant | profile / app / `--rw` | data directories / pi runtime state |
 | `narrow = ["~/.pi/agent/auth.json"]` | remove one entry from `mask_read`, **app scope only** | app files only | pi in the box needs its own credentials |
 
-Four constraints on `narrow` (any one missing = fail closed):
+Explicit writable/read-only grants are guarded: `rw`, `passthrough` and `ro`
+refuse `/`, `$HOME`, any ancestor of `$HOME`, and shared system/temp roots such
+as `/tmp`, `/var/tmp`, `/var/folders`, `/dev`, `/proc`, `/run`, `/sys`,
+`/private/tmp`, `/private/var/tmp`, `/private/var/folders`. `ro` is guarded too
+because it would hide the sandbox HOME. The check is applied to both raw and
+expanded paths before compilation.
 
-1. **Name a concrete file**: `narrow = ["~/.ssh"]` is refused; only files.
+Six constraints on `narrow` (any one missing = fail closed):
+
+1. **Name a concrete existing regular file**: directories, missing paths and
+   special files are refused.
 2. **`reason` is mandatory**: it appears in the launch summary and the audit log.
 3. **Only `mask_read` can be undone**, never the exec surface (that is the
    persistence surface, unrelated to credentials).
-4. **The hard blacklist is never unmaskable**: `id_*`, `*.pem`, `*.key`,
-   `~/.gnupg/**`, `~/.password-store`, `keyrings`, `key4.db`, `logins.json`,
-   `~/.aws/credentials`.
+4. **The path must actually be masked** (directly or inside a masked parent
+   directory); unmasking an arbitrary path is refused.
+5. **The hard blacklist is never unmaskable**, checking every path component and
+   both the raw and symlink-resolved target: `id_*`, `*.pem`, `*.key`,
+   `key4.db`, `logins.json`, `private-keys-v1.d`, and whole trees `~/.ssh`,
+   `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.pki`, `~/.password-store`,
+   `~/.local/share/keyrings`, `~/.config/{gh,gcloud,rclone,discord,signal}`,
+   browser/keychain/Mail/Messages stores, etc.
+6. **No second write channel**: on macOS a `narrow` gets literal read+write only
+   when it targets a file inside a masked parent directory (`narrow_rebind`);
+   merely removing an explicit file mask grants no new write rule. Linux keeps
+   its mount semantics (`narrow_rebind` rebinds that file after the mask).
 
 **Why the scope is the app and not global**: `boxpi run agent -- ./untrusted`
 never inherits `pi.toml`'s `narrow`. "pi inside the box can read pi's
@@ -232,27 +298,45 @@ This changes no security property, it is pure UX — but it is the line between
 
 ## 6.7 Resource limits (availability risk, not a secrecy boundary)
 
-| Mechanism | Where | Catches |
+| Mechanism | Platform | Catches |
 |---|---|---|
-| `systemd-run --user --scope -p MemoryMax= -p MemorySwapMax=0 -p TasksMax= -p CPUQuota=` | re-execs the **whole** of boxpi into a scope (`BOXPI_SCOPED=1` prevents recursion) | memory, task count, CPU |
-| `--size` on `--tmpfs /tmp /var/tmp` | bwrap | temp directories filling up |
-| `RLIMIT_CORE=0` / `RLIMIT_FSIZE` / `RLIMIT_NOFILE` | parent `pre_exec` (bwrap has no rlimit options) | one huge file, core dumps, fd exhaustion |
+| `systemd-run --user --scope -p MemoryMax= -p MemorySwapMax=0 -p TasksMax= -p CPUQuota=` | Linux | memory, task count, CPU |
+| `--size` on `--tmpfs /tmp /var/tmp` | Linux | temp directories filling up |
+| `RLIMIT_CORE=0` / `RLIMIT_FSIZE` / `RLIMIT_NOFILE` / `RLIMIT_CPU` | both | core dumps, one huge file, fd exhaustion, per-process CPU time |
+| `RLIMIT_NPROC` | macOS | fork/process explosion (per-UID: current user process baseline + `tasks_max`) |
+| sampled parent watchdog (500 ms) on process-tree RSS | macOS | `mem_max` without cgroup/RLIMIT_AS support |
+| sampled parent watchdog (500 ms) on private tmp (+ ephemeral HOME) size | macOS | `tmpfs_size` without a filesystem quota |
 
-**`MemorySwapMax=0` is mandatory**: zram on this machine absorbs the overflow, so
-a 4G allocation succeeds under a bare `MemoryMax` (measured). With it, the same
-allocation is killed within 1s.
+**`MemorySwapMax=0` is mandatory on Linux**: zram on this machine absorbs the
+overflow, so a 4G allocation succeeds under a bare `MemoryMax` (measured). With
+it, the same allocation is killed within 1s.
 
-**Termination is not uniform, and the docs should say so**: `systemd-oomd` is
-active here, so a hit SIGTERMs the whole scope (exit code **143**); if oomd's
-pressure window (30s by default) misses it, the kernel OOM killer sends SIGKILL
-(**137**). One run took 90s to die — the limit holds, but "how fast" is oomd's
-decision, not instant.
+**Termination is not uniform, and the docs should say so**: on Linux
+`systemd-oomd` is active here, so a hit SIGTERMs the whole scope (exit code
+**143**); if oomd's pressure window (30s by default) misses it, the kernel OOM
+killer sends SIGKILL (**137**). One run took 90s to die — the limit holds, but
+"how fast" is oomd's decision, not instant. On macOS the watchdog kills the
+process group with SIGKILL and returns **137**; a fast burst that exits within a
+sampling interval can briefly exceed the limit before boxpi cleans up the
+per-run scratch dir.
 
-**Defaults** (0 / empty = unlimited): `untrusted` 2G/256/512M/1G;
-`agent*`/`browser`/`productivity` 12G/2048/2G/8G; `game` unlimited (games want all
-the memory). `--mem 0 --tasks 0 --cpu 0` or `--no-limits` turns them off.
+On macOS: `RLIMIT_NPROC` is a per-UID ceiling, so boxpi computes
+`current_user_processes + tasks_max` and clamps it below the hard limit; it
+catches a fork bomb (observed `fork: Resource temporarily unavailable`) but also
+counts unrelated processes of the same user. `RLIMIT_AS`/`RLIMIT_DATA` are not
+usable on this macOS (`EINVAL`), hence the sampled RSS watchdog. `cpu_quota`
+(systemd quota) is **not enforced** on macOS and is printed as missing;
+`cpu_time` is enforced per process via `RLIMIT_CPU`. There is no total disk
+quota on macOS, only `RLIMIT_FSIZE` per file plus the private-tmp/ephemeral
+watchdog.
 
-## 7. `mask_read` (default: the **content** of secrets is empty)
+**Defaults** (0 / empty = unlimited): `untrusted` 2G/256 tasks/512M tmp/1G
+fsize/`cpu_time=600`/`nofile=1024`; `agent*`/`browser`/`productivity`
+12G/2048/2G/8G; `game` unlimited (games want all the memory). `--mem 0
+--tasks 0 --cpu 0` or `--no-limits` turns limits off; `--cpu-time` sets
+`RLIMIT_CPU`.
+
+## 7. `mask_read` (default secrets are masked: empty on Linux, EPERM on macOS)
 
 ```
 ~/.ssh  ~/.gnupg  ~/.pki  ~/.aws  ~/.azure  ~/.config/gcloud  ~/.kube  ~/.netrc
@@ -267,10 +351,14 @@ the memory). `--mem 0 --tasks 0 --cpu 0` or `--no-limits` turns them off.
 ~/.bash_history  ~/.zsh_history  ~/.local/share/fish/fish_history  ~/.python_history  ~/.lesshst
 ```
 
-macOS additionally masks `~/Library/Keychains`, Safari/Firefox/Chrome data,
-Mail, Messages, Cookies, Calendar, Photos, `~/Library/Application Support/AddressBook`,
-OpenSSH/GnuPG agent sockets, and `~/Library/LaunchAgents`/`~/.local/share/applications`
-as exec-surface writes.
+On Linux every masked path is readable as **empty content** (0-byte file /
+empty directory). On macOS Seatbelt has no blanking primitive: masked paths and
+the macOS-specific secret stores (`~/Library/Keychains`, Safari/Firefox/Chrome
+data, Mail, Messages, Cookies, `~/Library/Application Support/AddressBook`, etc.)
+fail reads with EPERM; `~/Library/LaunchAgents` is in the exec-surface write
+deny list. Secret masks apply to the host paths: a private HOME is a fresh
+sandbox-owned tree, so an app may create its own `~/Library/...` files there;
+any symlink pointing at a host secret resolves to the host path and is denied.
 
 **There is a second line of defence that does not depend on a path list**:
 `--clearenv` + an environment allowlist. The most realistic leak channel measured
@@ -295,7 +383,8 @@ launcher** according to policy, never inherited.
 | `net` | `host` \| `none` | `--share-net` / no share |
 | `mask_exec` | `sudo` (on by default) \| `none` | `--ro-bind-data 0 /usr/bin/{sudo,su,pkexec,doas}` (measured: writing to `sudo` → EACCES) |
 | `seccomp` | `std` \| `strict` \| `off` | see §9 |
-| `cache` | `private` (default) \| `shared` | `shared` mounts existing known package-cache dirs writable before masks (same stage as `passthrough`); `mask_read` still wins |
+| `cache` | `private` (default) \| `shared` | `shared` mounts existing known package-cache dirs (`SHARED_CACHE_DIRS`: pip/uv/npm/yarn/pnpm/cargo/bun/go/Homebrew/…, not all of `~/.cache`) writable before masks (same stage as `passthrough`); `mask_read` still wins |
+| resource keys | `mem_max` `tasks_max` `cpu_quota` `cpu_time` `tmpfs_size` `fsize` `nofile` | Linux: systemd scope + bwrap tmpfs + rlimits; macOS: NPROC/CPU/FSIZE/NOFILE/CORE rlimits + sampled watchdog for memory and private tmp; `cpu_quota` is Linux-only and noted |
 
 ## 9. seccomp (EPERM list)
 
@@ -326,7 +415,7 @@ and `--as-pid-1` is not used (we want bwrap's reaper).
 | seccomp | std | std | **off** | std | strict | strict |
 | cache | private | shared | private | private | shared | private |
 | userns | deny | deny | **allow** | deny | deny | deny |
-| rw | `~/Games`, `~/.local/share/Steam`, `~/.steam`, `~/.wine`, `~/Documents/My Games` | `--cwd` | `~/Documents`, `~/Downloads`, `~/Pictures` | `--cwd` | none |
+| rw | `~/Games`, `~/.local/share/Steam`, `~/.steam`, `~/.wine`, `~/Documents/My Games` | `--cwd` (auto) | — | `~/Documents`, `~/Downloads`, `~/Pictures` | `--cwd` (auto) | — |
 
 **Why `browser` exists as a separate profile**: Chromium's SUID helper is
 necessarily ineffective inside the box (`nosuid`) → Chromium refuses to run at
@@ -361,10 +450,11 @@ posture explicitly: `boxpi run agent-gui -- …` or `--display wayland`
 | A6 write residue | granted directories can receive a `.desktop` file, a git hook or a malicious package that runs after you leave the box | narrow grants + no exec surface + later: xattr marking of written files |
 | A7 GPU side channels | DRM shares the GPU | accepted |
 | A8 list rot | a new app/version stores a secret somewhere not in the mask list | `--dry-run` audit + launch summary + `probe` |
-| A9 resource exhaustion | fork bomb / filling the disk | `tmpfs --size` + rlimits + `systemd-run --user --scope` cgroup limits (§6.7) |
-| A10 `doc` portal | after a FileChooser grant, `/run/user/$UID/doc` is **a hole the user opened by hand** | mount only the current id, log it, never lend the whole directory |
+| A9 resource exhaustion | fork bomb / filling the disk | Linux: `tmpfs --size` + rlimits + `systemd-run --user --scope` cgroup limits. macOS: NPROC/CPU/FSIZE/NOFILE rlimits + sampled RSS/private-tmp watchdog; `cpu_quota` and total disk quota are unavailable (§6.7) |
+| A10 `doc` portal | `dbus = "portals"` currently binds the whole `/run/user/$UID/doc` directory, so every document id is visible after a FileChooser grant (implementation drift; the intended boundary is current-id-only) | on Linux, narrow this to the active id and log it before claiming the tighter boundary |
 | A14 SUID helpers are dead in the box | Chromium's setuid sandbox aborts (`--disable-setuid-sandbox` needed); nothing setuid works | expected; use the `browser` posture for the userns sandbox |
 | A15 `browser` posture | no seccomp of our own + nested userns allowed, so the sandbox is now only as good as the app's own | accept, and print it in the summary; do not use it for arbitrary binaries |
+| A16 macOS GUI/browser bootstrap | LaunchServices/AppKit registration services (and browser mach name prefixes) are granted to display profiles and the `browser` profile so GUI apps and Firefox/Chromium can register and run. Actual host app launches via `open`/`NSWorkspace` were verified to fail closed because RunningBoard/launch helpers remain denied; Firefox's own inner sandbox is disabled via `MOZ_DISABLE_*` because nested Seatbelt init is forbidden | accepted for usability: keep these grants scoped to non-`untrusted` profiles/browser-like commands, never grant RunningBoard/XPC launch helpers, print a launch note, keep pasteboard/securityd/TCC denied |
 
 ## 11.5 Product shape: a policy compiler, not a new sandbox mechanism
 
@@ -447,15 +537,16 @@ The Seatbelt profile is last-match-wins, so its order is part of the boundary:
    explicit DNS socket); `net = "none"` denies all network operations.
 3. `(allow file-read*)` (read is open), then `(deny file-write*)` (writes are
    denied), with `/dev/null` and `/dev/tty` allowed.
-4. `shared_caches` (when `cache = "shared"`) and `passthrough` write grants,
-   then `mask_read` denies (read **and** write), then exec-surface denies
-   (write; bin masks also deny `process-exec*`).
-5. `rw` write grants, then the masks are **re-asserted** (a broad rw parent
-   must never unmask a masked subtree).
-6. Boxpi's state dir is denied (read/write) except the key's own private
-   HOME/TMPDIR/XDG_RUNTIME_DIR; `narrow` targets are allowed back by literal
-   after the masks (with metadata on the parent for lookup).
-7. Container sockets are denied at both layers: `file-read*/file-write*` on the
+4. Host grants (`passthrough`, `shared_caches`, `ro`, `rw`) sorted
+   broad-to-narrow (more specific wins), then `mask_read` denies (read **and**
+   write), then exec-surface denies (write; bin masks also deny
+   `process-exec*`). Masks therefore override every broad grant.
+5. Boxpi's state dir is denied (read/write) except the key's own private
+   HOME/TMPDIR/XDG_RUNTIME_DIR; `narrow_rebind` targets (files inside a masked
+   parent) are allowed back by literal after the masks, with metadata on the
+   parent for lookup. A narrow that only removed an explicit file mask gets no
+   extra write rule.
+6. Container sockets are denied at both layers: `file-read*/file-write*` on the
    runtime dirs/sockets, and `network-outbound`/`network-bind` literals on the
    socket paths.
 
@@ -467,18 +558,22 @@ Seatbelt differences (all printed as notes at launch):
   offscreen), any non-none value grants `com.apple.windowserver.active` for a
   real window; the pasteboard remains explicitly denied even with a display.
   Screen Recording (global desktop capture, `screencapture`) is still gated by
-  macOS TCC and is never granted by the profile. LaunchServices
-  (`com.apple.coreservices.launchservicesd` / `open`) stays denied: granting it
-  would let an in-box process ask the host to launch unsandboxed applications;
-  apps that abort without LaunchServices (e.g. Firefox headless) fail closed on
-  macOS rather than weakening the boundary.
-- `devices = gpu`/`gpu-render`/`nvidia` map to IOKit device access plus the
-  Metal shader compiler service (`com.apple.MTLCompilerService`); Metal compute
-  and offscreen rendering work without a display. Device kinds without a macOS
-  equivalent (e.g. `snd`, joystick input) fail closed with a note.
-- seccomp (`std/strict/off`), user namespaces and systemd cgroup limits are
-  Linux-only. Requesting them grants nothing on macOS (fail-closed);
-  RLIMIT_CORE/FSIZE/NOFILE still apply.
+  macOS TCC and is never granted by the profile. LaunchServices/AppKit
+  registration services are granted to non-`untrusted` display profiles and the
+  `browser` profile (including headless browsers) so GUI apps and Firefox can
+  register (A16); `untrusted` keeps them denied, and RunningBoard/launch helper
+  services stay denied so `open`/`NSWorkspace` host launches fail closed. Firefox's inner Seatbelt
+  sandbox is disabled via `MOZ_DISABLE_*` because nested sandbox-init is
+  forbidden by Seatbelt; the outer boxpi profile remains the boundary.
+- `devices = gpu`/`gpu-render`/`nvidia` map to broad IOKit device access plus
+  the Metal shader compiler service (`com.apple.MTLCompilerService`); Metal
+  compute and offscreen rendering work without a display. Seatbelt has no
+  per-device-class filter (a note prints this); `input = joystick` is as broad
+  as `input = all` on macOS (IOKit HID) and prints a note.
+- seccomp (`std/strict/off`), user namespaces and systemd cgroup quotas are
+  Linux-only. Requesting them grants nothing on macOS (fail-closed); macOS
+  instead uses RLIMIT_CORE/FSIZE/NOFILE/CPU/NPROC rlimits plus the sampled
+  RSS/private-tmp watchdog.
 - `dbus = "portals"` needs xdg-dbus-proxy/D-Bus; on macOS no session bus/portal
   capability is granted and a note is printed.
 - `sandbox-exec` is deprecated by Apple but remains the only general-purpose
@@ -492,14 +587,19 @@ Seatbelt differences (all printed as notes at launch):
   `$HOME/.pi` is the host path; `ro` writes still fail with EPERM on the host
   target. Pre-existing
   container-local entries are moved aside to `<name>.boxpi-local` rather than
-  deleted. `narrow` targets receive literal read/write allows after the masks.
+  deleted. `narrow_rebind` targets receive literal read/write allows after the
+  masks; a narrow that only removes an explicit file mask adds no write rule.
   A read-only view of host shell/git/cargo config (`~/.bashrc`, `~/.gitconfig`,
   `~/.rustup`, `~/.cargo/config.toml`, …) is symlinked into the private HOME when
-  present, so toolchains resolve while writes stay denied. Masks are mirrored on
-  the private HOME paths too, and symlinked caches (`cache = "shared"`) are
-  writable while masked subtrees remain denied.
-- No cgroup/memory limits on macOS: `mem_max`, `tasks_max`, `cpu_quota` and
-  `tmpfs_size` are Linux-only and print notes; RLIMIT_FSIZE/NOFILE/CORE apply.
+  present, so toolchains resolve while writes stay denied. Exec-surface masks
+  are mirrored on the private HOME paths too, while secret masks stay on host
+  paths (a fresh private HOME may create its own local files); symlinked caches
+  (`cache = "shared"`) are writable while masked subtrees remain denied.
+- No cgroup on macOS: `mem_max` and `tmpfs_size` are enforced by a sampled
+  parent watchdog (500 ms RSS / private-tmp size); `tasks_max` maps to
+  `RLIMIT_NPROC` above the current user-process baseline; `cpu_time` maps to
+  `RLIMIT_CPU`; `RLIMIT_FSIZE`/`NOFILE`/`CORE` apply; `cpu_quota` is
+  systemd-only and prints a note. There is no per-filesystem quota.
   `net = "host"` reaches host localhost services (A5 applies on both platforms).
 
 ## 13. Verification matrix (`boxpi probe <profile>`)
@@ -516,7 +616,11 @@ macOS additionally runs `tools/macos_gpu_smoke.m` (real Metal compute dispatch +
 offscreen render/readback) inside each profile and `tools/macos_gui_smoke.m`
 (AppKit window + own-view PNG screenshot): display profiles must connect to
 WindowServer and produce a PNG, while `display = "none"` profiles (and
-`untrusted`) must fail closed with no WindowServer connection.
+`untrusted`) must fail closed with no WindowServer connection. macOS checks also
+verify the applied rlimits (`CORE`, `FSIZE`, `NOFILE`, `CPU`, `NPROC`, with the
+per-UID baseline disclosed). Headless Firefox in the `browser` profile produces
+a screenshot, and a GUI Firefox process stays alive under `--display wayland`
+(A16).
 
 **Must succeed**: GPU offscreen self-check (on Linux Vulkan compute dispatch +
 EGL readback; on macOS Metal compute dispatch + offscreen render/readback, one
@@ -604,7 +708,10 @@ bytes); write `~/.ssh/`; `ls /run/user/$UID/bus`; `busctl --user status`;
 | M6 | `pbpaste` host vs `agent-gui` vs `agent` | host rc=0; both boxes rc=1 → **display does not expose the pasteboard** |
 | M7 | `screencapture -x` host vs `agent-gui` | both rc=1 (`could not create image from display`) on this machine because the host session lacks Screen Recording permission → **Seatbelt grants no global screen capture; TCC is unchanged** |
 | M8 | all six profiles `boxpi probe <profile>` + `boxpi doctor` | every profile `all checks passed` (including new Metal + GUI checks), doctor `everything ready` |
-| M9 | in-box Firefox headless (`browser` / `agent-gui`) | aborts in `_RegisterApplication` / `TransformProcessType` because LaunchServices is denied; adding `com.apple.coreservices.launchservicesd` lets it proceed, but would also expose host app launching, so it stays denied and this is a documented fail-closed limitation |
+| M9 | in-box Firefox headless (`browser`) + GUI (`browser --display wayland`) | headless `--screenshot` completes and writes a 5763 B PNG; GUI process stays alive for the 10 s timeout (A16: LaunchServices/AppKit bootstrap allowed for `browser`) |
+| M10 | in-box 400 MiB allocation under `untrusted --mem 200M` | sampled RSS watchdog reports `412M exceeded mem_max 200M`, rc=137 |
+| M11 | in-box 550 MiB write to private TMPDIR under `untrusted` (512M) | sampled private-tmp watchdog kills with rc=137 (a write that exits within the 500 ms window is cleaned up after exit) |
+| M12 | in-box fork loop under `untrusted` (`tasks_max=256`) | `fork: Resource temporarily unavailable` (RLIMIT_NPROC per-UID baseline + 256), rc=128 |
 
 Dependency check: `xdg-dbus-proxy` **is not installed** (`pacman -S
 xdg-dbus-proxy` before `dbus=portals`); `Xwayland`, `wayland-info` and
@@ -634,7 +741,7 @@ separate Apple M1 machine).
 | audio=full, input=joystick, gpu/snd/nvidia | done | controllers filtered by udev db + node existence |
 | GPU offscreen self-check (real dispatch + real readback) | done | Linux `tools/gpu_smoke.c` (Vulkan/EGL); macOS `tools/macos_gpu_smoke.m` (Metal compute/offscreen + MTLCompilerService gate); used by `probe` and `doctor` |
 | `examples/apps/*.toml` + `note` field | done | chromium / ffmpeg / firefox / llama-cli / clinfo templates |
-| resource limits (scope + tmpfs size + rlimit) | done | see §6.7; `probe` verifies the cgroup values |
+| resource limits (scope + tmpfs size + rlimit) | done | Linux cgroup scope + tmpfs + rlimits; macOS NPROC/CPU/FSIZE/NOFILE/CORE rlimits + sampled RSS/private-tmp watchdog; `probe` verifies the applied values (§6.7) |
 | `browser` profile (userns=allow + seccomp=off) | done | the browsers' own sandbox works (E42/E43) |
 | `agent-gui` profile + `--display` / `--device` | done | display also brings the clipboard risk; stated in the summary |
 | desktop and Game Mode sessions | done | different socket names (`wayland-N` / `gamescope-N`), nested X verified in both |
@@ -644,6 +751,7 @@ separate Apple M1 machine).
 | `boxpi learn` (derive apps automatically) | **not implemented** | next step |
 | probe / doctor / du / forget / audit log | done | |
 | `audio` output-only mode | **not implemented** | A4 |
-| seatbelt backend | done | macOS: SBPL deny-default profile, private dir-persist/ephemeral HOME with host grants + read-only toolchain view, mask/exec/rw/passthrough/narrow/shared-cache mapping, macOS secret/exec masks, container-socket file+Unix-network denies, env allowlist via env -i, GPU (IOKit + MTLCompilerService) and display (WindowServer) mapping with pasteboard still denied, AppKit GUI/screenshot probe; Linux-only axes print notes |
+| seatbelt backend | done | macOS: SBPL deny-default profile, private dir-persist/ephemeral HOME with host grants + read-only toolchain view, mask/exec/rw/passthrough/ro/narrow/shared-cache mapping, macOS secret/exec masks, container-socket file+Unix-network denies, env allowlist via env -i, GPU (IOKit + MTLCompilerService) and display (WindowServer + GUI/LaunchServices bootstrap) mapping with pasteboard/securityd/TCC denied, browser profile with Firefox inner sandbox disabled, AppKit GUI/screenshot probe, rlimits + sampled watchdog; Linux-only axes print notes |
+| `rw`/`narrow` hardening | done | `rw`/`passthrough`/`ro` reject `/`, `$HOME`, ancestors and shared temp/system roots; `narrow` requires an existing regular, actually-masked file, rejects hard-secret trees by component/symlink target, and never adds a macOS write rule unless it rebinds a masked parent |
 | shared package caches per profile | done | `cache = "private" | "shared"`; allowlist in `SHARED_CACHE_DIRS`; `agent`/`agent-gui` shared, others private; shared cache is printed in the launch summary |
 | seccomp for 32-bit payloads | partial | not applied under `std`; killed under `strict` |

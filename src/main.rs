@@ -69,7 +69,8 @@ run options:
   --userns MODE    deny (default, nested userns off) | allow (lets the app run its own sandbox)
   --mem SIZE       memory cap (e.g. 8G; 0 = unlimited), applied via systemd user scope
   --tasks N        task count cap (fork bombs)
-  --cpu PCT        CPU quota, percent
+  --cpu PCT        CPU quota, percent (Linux systemd scope)
+  --cpu-time S     per-process CPU time limit in seconds (RLIMIT_CPU; 0 = unlimited)
   --no-limits      disable resource limits for this run
   --device NAME    gpu | gpu-render | snd | nvidia (repeatable)
   --rw PATH        extra writable path (repeatable; cannot unmask a masked path)
@@ -213,6 +214,16 @@ fn parse_run(args: &[OsString]) -> Result<RunArgs, String> {
                         .map_err(|_| "--cpu needs an integer percentage")?,
                 );
             }
+            "--cpu-time" => {
+                i += 1;
+                ov.cpu_time = Some(
+                    args.get(i)
+                        .ok_or("--cpu-time requires an argument")?
+                        .to_string_lossy()
+                        .parse()
+                        .map_err(|_| "--cpu-time needs an integer number of seconds")?,
+                );
+            }
             "--no-limits" => ov.no_limits = true,
             "--userns" => {
                 i += 1;
@@ -319,10 +330,53 @@ fn print_summary(spec: &Spec, compiled: &backend::Compiled, degraded: Option<&st
         spec.rw.len(),
         compiled.args.len()
     );
+    eprintln!(
+        "boxpi: rw (host-writable): {}",
+        if spec.rw.is_empty() {
+            "none".to_string()
+        } else {
+            spec.rw
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    );
+    if !spec.auto_rw.is_empty() {
+        eprintln!(
+            "boxpi: auto rw from cwd (profile={}): {}",
+            spec.profile,
+            spec.auto_rw
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
     if !spec.passthrough.is_empty() {
         eprintln!(
             "boxpi: passthrough (real bind, host-visible): {}",
             spec.passthrough
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    if !spec.ro.is_empty() {
+        eprintln!(
+            "boxpi: ro (host-read-only view): {}",
+            spec.ro
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    if !spec.narrow.is_empty() {
+        eprintln!(
+            "boxpi: narrow (app-scoped unmask): {}",
+            spec.narrow
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
@@ -408,6 +462,183 @@ pub fn compile_with_runtime(
     }
     let compiled = backend::current().compile(spec, dirs, &rt)?;
     Ok((compiled, guard))
+}
+
+/// Configure the rlimits applied between fork and exec. Keeping this in one
+/// place means `run`, `probe` and the smoke helpers all enforce the same limits,
+/// not just the main launch path.
+pub fn apply_rlimits(cmd: &mut std::process::Command, spec: &Spec) {
+    let (fsize, nofile, cpu_time) = (spec.fsize, spec.nofile, spec.cpu_time);
+    #[cfg(target_os = "macos")]
+    let nproc = if spec.tasks_max > 0 {
+        policy::macos_nproc_limit(spec)
+    } else {
+        0
+    };
+    #[cfg(not(target_os = "macos"))]
+    let nproc: u64 = 0;
+    unsafe {
+        cmd.pre_exec(move || {
+            #[cfg(target_os = "macos")]
+            {
+                // Put the sandbox tree in its own process group so the parent
+                // watchdog can kill a process that ignores/outlives its child.
+                let _ = libc::setpgid(0, 0);
+            }
+            let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            libc::setrlimit(libc::RLIMIT_CORE, &core);
+            if fsize > 0 {
+                let r = libc::rlimit { rlim_cur: fsize, rlim_max: fsize };
+                libc::setrlimit(libc::RLIMIT_FSIZE, &r);
+            }
+            if nofile > 0 {
+                let r = libc::rlimit { rlim_cur: nofile, rlim_max: nofile };
+                libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+            }
+            if cpu_time > 0 {
+                let r = libc::rlimit { rlim_cur: cpu_time, rlim_max: cpu_time };
+                libc::setrlimit(libc::RLIMIT_CPU, &r);
+            }
+            #[cfg(target_os = "macos")]
+            if nproc > 0 {
+                let r = libc::rlimit { rlim_cur: nproc, rlim_max: nproc };
+                libc::setrlimit(libc::RLIMIT_NPROC, &r);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dir_bytes(p: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+    for e in rd.flatten() {
+        let path = e.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(md) if md.is_dir() => total = total.saturating_add(dir_bytes(&path)),
+            Ok(md) if md.file_type().is_file() => total = total.saturating_add(md.len()),
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Sum RSS (and return descendant pids) for one process tree using `ps`.
+/// macOS has no cgroup, so this is the only portable way to bound total memory.
+#[cfg(target_os = "macos")]
+fn process_tree_rss(root_pid: u32) -> (u64, Vec<i32>) {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,rss="])
+        .output()
+    else {
+        return (0, Vec::new());
+    };
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let mut rss: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut it = line.split_whitespace();
+        let (Some(pid), Some(ppid), Some(kb)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(kb)) = (pid.parse::<u32>(), ppid.parse::<u32>(), kb.parse::<u64>()) {
+            children.entry(ppid).or_default().push(pid);
+            rss.insert(pid, kb.saturating_mul(1024));
+        }
+    }
+    let mut queue = std::collections::VecDeque::from([root_pid]);
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u64;
+    let mut pids = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        total = total.saturating_add(*rss.get(&pid).unwrap_or(&0));
+        pids.push(pid as i32);
+        if let Some(kids) = children.get(&pid) {
+            queue.extend(kids.iter().copied());
+        }
+    }
+    (total, pids)
+}
+
+/// Wait for the child while enforcing the sampled macOS fallback for limits
+/// that have no kernel per-box mechanism (mem_max, tmpfs_size). Limits with a
+/// real rlimit (NPROC/CPU/FSIZE/NOFILE/CORE) are applied in pre_exec instead.
+#[cfg(target_os = "macos")]
+fn wait_monitored(
+    child: &mut std::process::Child,
+    spec: &Spec,
+    dirs: &state::KeyDirs,
+) -> Result<i32, String> {
+    let monitor_disk = spec.tmpfs_size > 0;
+    let monitor_mem = spec.mem_max > 0;
+    if !monitor_disk && !monitor_mem {
+        let st = child.wait().map_err(|e| format!("waiting for sandbox: {e}"))?;
+        return Ok(st.code().unwrap_or(1));
+    }
+    let mut last_check = std::time::Instant::now();
+    loop {
+        if let Some(st) = child.try_wait().map_err(|e| format!("waiting for sandbox: {e}"))? {
+            return Ok(st.code().unwrap_or(1));
+        }
+        if last_check.elapsed() >= std::time::Duration::from_millis(500) {
+            last_check = std::time::Instant::now();
+            if monitor_mem {
+                let (rss, pids) = process_tree_rss(child.id());
+                if rss > spec.mem_max {
+                    eprintln!(
+                        "boxpi: killed sandbox: total RSS {}M exceeded mem_max {}M (sampled watchdog; no cgroup/RLIMIT_AS on macOS)",
+                        rss / 1024 / 1024,
+                        spec.mem_max / 1024 / 1024
+                    );
+                    unsafe {
+                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    }
+                    for pid in pids {
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(137);
+                }
+            }
+            if monitor_disk {
+                let mut roots = vec![dirs.root.join("tmp")];
+                if spec.home == HomeMode::OverlayEphemeral {
+                    roots.push(dirs.root.join("ephemeral-home"));
+                }
+                let used: u64 = roots.iter().map(|p| dir_bytes(p)).sum();
+                if used > spec.tmpfs_size {
+                    eprintln!(
+                        "boxpi: killed sandbox: private tmp/ephemeral HOME {}M exceeded tmpfs_size {}M (sampled watchdog; no quota on macOS)",
+                        used / 1024 / 1024,
+                        spec.tmpfs_size / 1024 / 1024
+                    );
+                    unsafe {
+                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(137);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wait_monitored(
+    child: &mut std::process::Child,
+    _spec: &Spec,
+    _dirs: &state::KeyDirs,
+) -> Result<i32, String> {
+    let st = child.wait().map_err(|e| format!("waiting for sandbox: {e}"))?;
+    Ok(st.code().unwrap_or(1))
 }
 
 fn cmd_run(args: &[OsString]) -> Result<i32, String> {
@@ -511,30 +742,21 @@ fn cmd_run(args: &[OsString]) -> Result<i32, String> {
         child.env_clear();
     }
     child.args(&compiled.args);
-    let (fsize, nofile) = (spec.fsize, spec.nofile);
-    unsafe {
-        child.pre_exec(move || {
-            let core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-            libc::setrlimit(libc::RLIMIT_CORE, &core);
-            if fsize > 0 {
-                let r = libc::rlimit { rlim_cur: fsize, rlim_max: fsize };
-                libc::setrlimit(libc::RLIMIT_FSIZE, &r);
-            }
-            if nofile > 0 {
-                let soft = libc::rlimit { rlim_cur: nofile, rlim_max: nofile };
-                libc::setrlimit(libc::RLIMIT_NOFILE, &soft);
-            }
-            Ok(())
-        });
-    }
-    let status = match child.status() {
-        Ok(s) => s,
+    apply_rlimits(&mut child, &spec);
+    let mut child = match child.spawn() {
+        Ok(c) => c,
         Err(e) => {
             compiled.cleanup();
             return Err(format!("starting {}: {e}", compiled.program.display()));
         }
     };
-    let code = status.code().unwrap_or(1);
+    let code = match wait_monitored(&mut child, &spec, &dirs) {
+        Ok(code) => code,
+        Err(e) => {
+            compiled.cleanup();
+            return Err(e);
+        }
+    };
     compiled.cleanup();
 
     // Turn "your state silently went into the upper" into a visible hint.

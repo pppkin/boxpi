@@ -17,7 +17,7 @@
 | 形态 | **只做 CLI**（`boxpi run/probe/doctor/du/forget`），无 GUI、无托盘 |
 | 后端 | **Linux 用 `bwrap`，macOS 用 `seatbelt`（`sandbox-exec`）**；两者编译同一份 `Spec`，差异必须 fail closed 并在 `Compiled.notes` 打印 |
 | 容器 | **agent/untrusted 不给 podman/docker**（socket 永不放行，见 §5） |
-| per-app 覆盖 | `apps/<program>.toml` 是**兼容性补丁**：`passthrough`/`ro`/`rw`/`devices`/`env` 只增；嵌套 `ro`/`rw` 按路径深度排序（更具体者生效）；`narrow` 解封必须具名到文件并给 `reason`；私钥类（硬黑名单）永不可解封 |
+| per-app 覆盖 | `apps/<program>.toml` 是**兼容性补丁**：`passthrough`/`ro`/`rw`/`devices`/`env` 只增；嵌套 `ro`/`rw` 按路径深度排序（更具体者生效）；`narrow` 必须指向已存在、确实被掩蔽的普通文件并给 `reason`；身份/凭据目录树（硬黑名单）永不可解封 |
 | profile 与 app 的分工 | profile = 安全姿态（常数、人 review）；app = 兼容性（线性、机械可推导、以后可由 `learn` 生成） |
 | 非目标 | 无 daemon、无 setuid、无 FUSE/LD_PRELOAD/ptrace 假隔离、无通用沙盒 DSL、无 GUI、无打包 |
 
@@ -42,13 +42,16 @@ dbus/systemd/X11/podman 遥控宿主）④不可逆破坏。
 
 - **I1** 宿主文件系统永不被写入，**唯一**宿主写入口是 policy 里的 `rw` 授权
   （以及 overlay 的 upper —— 它在宿主上，但不是被沙盒直写的）。
-- **I2** `mask_read` 列出的路径在盒内**内容为空**（不是"不存在"）。
+- **I2** `mask_read` 列出的路径在 Linux 盒内**内容为空**（不是"不存在"）；macOS
+  Seatbelt 没有清空原语，改为拒绝读写（EPERM），同样不是"不存在"。
 - **I3** 未声明的能力不给；policy 里出现未知键 → **fail closed** 报错退出。
-- **I4** argv 顺序固定：`基础 ro-bind` → `$HOME overlay` → `passthrough` →
-  `机密 mask` → `exec 面 mask` → `rw 授权` → `devices` →
-  `runtime(XDG/dbus/wayland)` → `setenv` → `COMMAND`。
-  （`passthrough` 必须排在掩蔽**之前**，否则"共享整个目录"会顶掉里面的单文件掩蔽；
-  `rw` 排在掩蔽之后，用于纯数据目录。）
+- **I4** 端口授权统一在掩蔽**之前**生效，掩蔽必须在所有宽授权之后重新压过：
+  Linux argv 顺序：`基础 ro-bind` → `$HOME overlay` → `passthrough`/`shared_caches`/
+  `ro` → `rw 授权` → `机密 mask` → `exec 面 mask` → `devices` →
+  `runtime(XDG/dbus/wayland)` → `setenv` → `COMMAND`；
+  macOS SBPL 同理：host grants（`passthrough`/`shared_caches`/`ro`/`rw`）按由宽到窄
+  排序，然后 `mask_read` 拒绝、再 `exec` 面拒绝（更具体的规则在后，所以掩蔽永远压过宽授权）。
+  这样"共享整个目录"不会顶掉里面的单文件掩蔽，`rw` 父目录也不会重新打开被掩蔽子树。
 - **I5** 失败要响：`--dry-run` 打印完整 argv；启动时 stderr 打印生效边界摘要；
   `boxpi probe` 可复核每条声明。
 - **I6** 掩蔽的副作用必须解释：被 mask 的路径若出现 EACCES/EROFS，launcher 在摘要里
@@ -71,6 +74,10 @@ dbus/systemd/X11/podman 遥控宿主）④不可逆破坏。
   （`--ro-bind-data 0`）或只读（`--ro-bind`，写入 EROFS）。要清空目录内某个文件：
   先 tmp-overlay 父目录，再在该文件上叠 `--ro-bind-data 0`（顺序在后）。
 
+macOS Seatbelt 没有 overlay 也没有"读为空"原语：`mask_read` 与 `mask_exec` 是普通
+`deny file-read*` / `deny file-write*` 规则（EPERM），`ro` 宿主视图是放行读 + 拒绝写，
+而不是重定向到 tmpfs 层。
+
 ## 5. 路径边界
 
 | 目标 | 做法 |
@@ -87,6 +94,11 @@ dbus/systemd/X11/podman 遥控宿主）④不可逆破坏。
 | `docker.sock` / podman sock | 不 bind（本机是指向 `/run/podman/podman.sock` 的符号链接）；`agent`/`untrusted` 额外掩蔽 `/run/podman`、`/run/docker*`、`~/.local/share/containers` |
 | 宿主 X11 socket | 默认不 bind |
 | 网络 | `--unshare-all --share-net`（默认）；`--net none` 时去掉 `--share-net` |
+
+macOS 对同一套边界的映射：`/` 通过全局 `(allow file-read*)` 可读、写全局拒绝；
+`$HOME` 是沙盒私有的目录；私有 `TMPDIR`/`XDG_RUNTIME_DIR` 位于当前 key 的 state 目录；
+每用户 Darwin 临时目录只在非 ephemeral 运行时为兼容性放行写；其他 key 的 state
+目录拒绝；容器 socket 在文件层与 Unix socket 层都拒绝。
 
 ## 6. `$HOME = overlay-persist` 的三条硬约束
 
@@ -154,7 +166,9 @@ upper 的四个硬要求（= 探测项）：`user.*` xattr、`readdir` 带 `d_ty
 `seatbelt` 后端把 `overlay-persist` 映射成 `dir-persist`（私有 HOME 位于
 `~/.local/state/boxpi/<key>/home`），把 `overlay-ephemeral` 映射成同 key 下每次启动
 清空、退出后删除的私有 HOME。两者都会在摘要里打印 `degraded:` note。**绝不**降级成
-可写的真实 `$HOME`。
+可写的真实 `$HOME`。私有 HOME 会把显式宿主家目录授权（`passthrough`/`ro`/`rw`/
+`narrow`/共享缓存）symlink 进来，并把 `HOME_READONLY_LINKS` 里的工具链 dotfiles
+只读暴露；容器内已有的同名条目改名为 `<name>.boxpi-local` 而非删除。
 
 ## 6.6 状态归属：`passthrough` 与 `narrow`
 
@@ -168,13 +182,26 @@ overlay 的副作用是**盒内状态对宿主不可见**。对"盒内外同时�
 | `rw = ["~/Projects"]` | 普通可写授权 | profile / app / `--rw` | 数据目录 / pi 运行时状态 |
 | `narrow = ["~/.pi/agent/auth.json"]` | 从 `mask_read` 里移除一项，**仅 app 作用域** | 仅 app 文件 | 盒内 pi 需要自己的凭据 |
 
-`narrow` 的四条约束（缺一条就 fail closed）：
+`narrow` 的六条约束（缺一条就 fail closed）：
 
-1. **具名到文件**：`narrow = ["~/.ssh"]` 直接拒；只能写具体文件。
-2. **必须给 `reason`**：启动摘要和审计日志都会带上。
-3. **只能解封 `mask_read`**，不能解封 exec 面（那是持久化面，与凭据无关）。
-4. **硬黑名单永不可解封**：`id_*`、`*.pem`、`*.key`、`~/.gnupg/**`、
-   `~/.password-store`、`keyrings`、`key4.db`、`logins.json`、`~/.aws/credentials`。
+1. **具名到文件**：必须已存在且是普通文件（symlink 解析到目标后判断）；目录直接拒。
+2. **只能解封 `mask_read`**：目标必须确实被某个默认/配置 mask 覆盖，不能解封 exec 面。
+3. **必须给 `reason`**：启动摘要和审计日志都会带上。
+4. **硬黑名单永不可解封**：`id_*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、
+   `~/.ssh/**`、`~/.gnupg/**`、`~/.aws/**`、`~/.azure/**`、`~/.config/gcloud/**`、
+   `~/.kube/**`、`~/.password-store/**`、`keyrings`、`~/.pki/**`、`*.keychain*`、
+   `key4.db`、`logins.json`、`cookies.sqlite`、`~/Library/Keychains/**`、浏览器配置、
+   以及 `~/.netrc`、`~/.git-credentials`、`~/.docker/config.json`、`~/.npmrc`、
+   `~/.pypirc`、`~/.config/gh/hosts.yml` 等凭据文件。
+5. **父目录同样受保护**：`narrow` 目标及其所有父路径不能命中机密目录树；不能以
+   `narrow` 目录或 `~/.ssh` 指代子树。
+6. **没有第二条写通道**：macOS 上只有目标位于被掩蔽的父目录内（`narrow_rebind`）时
+   才给它 literal 读写放行；仅仅解除单文件掩蔽不加任何写规则。Linux 保持挂载语义
+   （`narrow_rebind` 在掩蔽后重新 bind 那个文件）。
+
+同样，显式 `rw`/`passthrough`/`ro` 拒绝 `/`、`$HOME`、`$HOME` 的祖先以及共享临时/
+系统根（`/tmp`、`/var/tmp`、`/run`、`/dev`、`/proc`、`/sys`）；要授权大目录必须逐项
+显式列出，不能用一个父目录抹掉 overlay 不变量。
 
 **为什么作用域是 app 而不是全局**：`boxpi run agent -- ./untrusted` 永远不会继承
 `pi.toml` 的 `narrow`。也就是说"盒内 pi 能读 pi 的凭据"是**自我访问**，不是泄露；
@@ -197,25 +224,38 @@ overlay 的副作用是**盒内状态对宿主不可见**。对"盒内外同时�
 
 ## 6.7 资源上限（可用性风险，不是保密边界）
 
-| 机制 | 位置 | 兜住什么 |
+| 机制 | 平台 | 兜住什么 |
 |---|---|---|
-| `systemd-run --user --scope -p MemoryMax= -p MemorySwapMax=0 -p TasksMax= -p CPUQuota=` | 把**整个 boxpi** 重入进 scope（`BOXPI_SCOPED=1` 防重入） | 内存、任务数、CPU |
-| `--size` 作用于 `--tmpfs /tmp /var/tmp` | bwrap | 临时目录写满 |
-| `RLIMIT_CORE=0` / `RLIMIT_FSIZE` / `RLIMIT_NOFILE` | 父进程 `pre_exec`（bwrap 没有 rlimit 选项） | 单文件写爆、core dump、fd 耗尽 |
+| `systemd-run --user --scope -p MemoryMax= -p MemorySwapMax=0 -p TasksMax= -p CPUQuota=` | Linux | 内存、任务数、CPU |
+| `--size` 作用于 `--tmpfs /tmp /var/tmp` | Linux | 临时目录被写满 |
+| `RLIMIT_CORE=0` / `RLIMIT_FSIZE` / `RLIMIT_NOFILE` / `RLIMIT_CPU` | 双端 | 单文件写爆、core dump、fd 耗尽、单进程 CPU 时间 |
+| `RLIMIT_NPROC` | macOS | fork/进程爆炸（per-UID：当前用户进程基线 + `tasks_max`） |
+| 父进程 500ms 采样 watchdog 盯进程树 RSS | macOS | 无 cgroup/RLIMIT_AS 时的 `mem_max` |
+| 父进程 500ms 采样 watchdog 盯私有 tmp（含 ephemeral HOME）体积 | macOS | 无文件系统配额时的 `tmpfs_size` |
 
 **`MemorySwapMax=0` 是必须的**：本机 zram 会兜底，只设 `MemoryMax` 时 4G 申请能成功
 （实测）。加上之后同样的申请在 1s 内被终止。
 
-**终止方式不统一，文档要写清楚**：本机 `systemd-oomd` active → 命中时给整个 scope
-SIGTERM（退出码 **143**）；若 oomd 的压力窗口（默认 30s）没赶上，内核 OOM 会给
+**终止方式不统一，文档要写清楚**：Linux 本机 `systemd-oomd` active → 命中时给整个
+scope SIGTERM（退出码 **143**）；若 oomd 的压力窗口（默认 30s）没赶上，内核 OOM 会给
 SIGKILL（**137**）。曾观察到一次 90s 才终止 —— 限值确实在，但"多久死"取决于 oomd，
-不是即时。
+不是即时。macOS 的 watchdog 对进程组发 SIGKILL 并返回 **137**；在采样间隔内快速突发
+后立刻退出的写入仍可能短暂超限，boxpi 会在退出后清理每次运行的 scratch 目录。
 
-**默认值**（0/空 = 不限）：`untrusted` 2G/256/512M/1G；`agent*`/`browser`/`productivity`
+macOS 上 `RLIMIT_NPROC` 是 per-UID 上限，boxpi 取
+`当前用户进程数 + tasks_max` 并夹在 hard limit 以下；它能拦住 fork bomb（实测
+`fork: Resource temporarily unavailable`），但同用户的其他进程也计入。本机
+`RLIMIT_AS`/`RLIMIT_DATA` 不可用（`EINVAL`），所以内存用采样 RSS watchdog。
+`cpu_quota`（systemd 配额）在 macOS 上**不生效**并打印缺失；`cpu_time` 用
+`RLIMIT_CPU` 按进程生效。macOS 没有总磁盘配额，只有单文件 `RLIMIT_FSIZE` 加
+私有 tmp/ephemeral watchdog。
+
+**默认值**（0/空 = 不限）：`untrusted` 2G/256 tasks/512M tmp/1G
+fsize/`cpu_time=600`/`nofile=1024`；`agent*`/`browser`/`productivity`
 12G/2048/2G/8G；`game` 不限（游戏要用满内存）。`--mem 0 --tasks 0 --cpu 0` 或
-`--no-limits` 可关。
+`--no-limits` 可关；`--cpu-time` 设置 `RLIMIT_CPU`。
 
-## 7. `mask_read`（默认：机密的**内容**为空）
+## 7. `mask_read`（默认：Linux 内容为空，macOS EPERM）
 
 ```
 ~/.ssh  ~/.gnupg  ~/.pki  ~/.aws  ~/.azure  ~/.config/gcloud  ~/.kube  ~/.netrc
@@ -230,9 +270,13 @@ SIGKILL（**137**）。曾观察到一次 90s 才终止 —— 限值确实在�
 ~/.bash_history  ~/.zsh_history  ~/.local/share/fish/fish_history  ~/.python_history  ~/.lesshst
 ```
 
-macOS 额外掩蔽 `~/Library/Keychains`、Safari/Firefox/Chrome 数据、Mail、Messages、
-Cookies、Calendar、Photos、`~/Library/Application Support/AddressBook`、OpenSSH/GnuPG
-agent socket，并把 `~/Library/LaunchAgents`、`~/.local/share/applications` 列入执行面禁写。
+Linux 上每个掩蔽路径可读但**内容为空**（0 字节文件 / 空目录）。macOS Seatbelt 没有
+清空原语：上述掩蔽路径与 macOS 额外机密存储（`~/Library/Keychains`、Safari/Firefox/Chrome
+数据、Mail、Messages、Cookies、`~/Library/Application Support/AddressBook`、OpenSSH/
+GnuPG agent socket 等）读取以 EPERM 失败；`~/Library/LaunchAgents` 与
+`~/.local/share/applications` 列入执行面禁写。机密掩蔽只作用于宿主路径：私有 HOME
+是全新的沙盒自有目录树，允许应用在其中创建自己的 `~/Library/...` 文件；指向宿主机密的
+symlink 解析到宿主路径，仍会被拒绝。
 
 **另有一层不靠路径清单的防线**：`--clearenv` + 环境变量白名单。实测最现实的泄露渠道是
 env（`ANTHROPIC_API_KEY`、`GITHUB_TOKEN`、`AWS_*`、`SSH_AUTH_SOCK`、
@@ -255,7 +299,8 @@ env（`ANTHROPIC_API_KEY`、`GITHUB_TOKEN`、`AWS_*`、`SSH_AUTH_SOCK`、
 | `net` | `host` \| `none` | `--share-net` / 不 share |
 | `mask_exec` | `sudo`（默认开）\| `none` | `--ro-bind-data 0 /usr/bin/{sudo,su,pkexec,doas}`（实测写入 `sudo` → EACCES） |
 | `seccomp` | `std` \| `strict` \| `off` | 见 §9 |
-| `cache` | `private`（默认）\| `shared` | `shared` 在掩蔽前挂载已存在的已知包缓存目录（与 `passthrough` 同阶段）；`mask_read` 仍然优先 |
+| `cache` | `private`（默认）\| `shared` | `shared` 在掩蔽前挂载已存在的已知包缓存目录（`SHARED_CACHE_DIRS`：pip/uv/npm/yarn/pnpm/cargo/bun/go/Homebrew/…，不是整个 `~/.cache`；与 `passthrough` 同阶段）；`mask_read` 仍然优先 |
+| 资源键 | `mem_max` `tasks_max` `cpu_quota` `cpu_time` `tmpfs_size` `fsize` `nofile` | Linux：systemd scope + bwrap tmpfs + rlimit；macOS：NPROC/CPU/FSIZE/NOFILE/CORE rlimit + 采样内存/私有 tmp watchdog；`cpu_quota` 仅 Linux 并打印 note |
 
 ## 9. seccomp（EPERM 列表）
 
@@ -286,7 +331,7 @@ chroot`
 | seccomp | std | std | **off** | std | strict | strict |
 | cache | private | shared | private | private | shared | private |
 | userns | deny | deny | **allow** | deny | deny | deny |
-| rw | `~/Games`、`~/.local/share/Steam`、`~/.steam`、`~/.wine`、`~/Documents/My Games` | `--cwd` | `~/Documents`、`~/Downloads`、`~/Pictures` | `--cwd` | 无 |
+| rw | `~/Games`、`~/.local/share/Steam`、`~/.steam`、`~/.wine`、`~/Documents/My Games` | `--cwd`（自动） | — | `~/Documents`、`~/Downloads`、`~/Pictures` | `--cwd`（自动） | — |
 
 **`browser` 档为什么要单独存在**：Chromium 的 SUID helper 在盒内必然 `nosuid` 失效 →
 它会 FATAL 拒绝运行。要让它走**自己的 userns namespace sandbox**，必须 ①不关嵌套 userns
@@ -315,10 +360,11 @@ chroot`
 | A6 写残留 | 授权的目录里可种 `.desktop`/git hook/恶意包，出盒后被执行 | 窄授权 + 不给 exec 面 + 以后给写入文件打 xattr |
 | A7 GPU 侧信道 | DRM 共享 GPU | 接受 |
 | A8 清单漏项 | 新版本/新程序把机密存到清单外 | `--dry-run` 审计 + 启动摘要 + `probe` |
-| A9 资源耗尽 | fork bomb / 写满磁盘 | `tmpfs --size` + rlimit + `systemd-run --user --scope` 的 cgroup 限制（§6.7） |
-| A10 `doc` 门户 | FileChooser 授权后 `/run/user/$UID/doc` 是**用户亲手开的洞** | 只挂当次 id、记录日志、不整目录外借 |
+| A9 资源耗尽 | fork bomb / 写满磁盘 | Linux：`tmpfs --size` + rlimit + `systemd-run --user --scope` cgroup 限制。macOS：NPROC/CPU/FSIZE/NOFILE rlimit + 采样 RSS/私有 tmp watchdog；`cpu_quota` 与总磁盘配额不可用（§6.7） |
+| A10 `doc` 门户 | `dbus = "portals"` 当前把整个 `/run/user/$UID/doc` 目录 bind 进盒内，FileChooser 授权后所有 document id 可见（实现漂移；设计边界是只挂当次 id） | 在 Linux 上收窄到当前 id 并记日志之前，不宣称已实现更紧的边界 |
 | A14 盒内 setuid helper 全废 | Chromium 的 setuid sandbox 直接 abort（必须 `--disable-setuid-sandbox`）；任何 setuid 都不工作 | 预期行为；要用浏览器自带沙盒就走 `browser` 档 |
 | A15 `browser` 档 | 我们没有 seccomp + 放行嵌套 userns，沙盒强度退化为"应用自己的沙盒有多好" | 接受，并在摘要里打印；不要拿它跑任意二进制 |
+| A16 macOS GUI/browser 启动服务 | LaunchServices/AppKit 注册服务（及浏览器相关 mach name 前缀）授予 display profile 与 `browser` 档，使 GUI 应用和 Firefox/Chromium 能注册运行；实测 `open`/`NSWorkspace` 启动宿主应用会因 RunningBoard/launch helper 仍被拒绝而 fail closed；Firefox 内层沙盒因禁止嵌套 Seatbelt init 而通过 `MOZ_DISABLE_*` 关闭 | 为可用性接受：只授给非 `untrusted` 的 display profile / `browser` 类命令，永不授予 RunningBoard/XPC launch helper，启动摘要打印 note，pasteboard/securityd/TCC 继续拒绝 |
 
 ## 11.5 产品形态：它是 policy 编译器，不是新沙盒机制
 
@@ -390,20 +436,21 @@ Seatbelt 规则是后匹配者胜，所以顺序本身属于边界：
    mach-lookup 白名单（基线放开 `system.logger`/`logd`、trust 评估、opendirectory
    libinfo 与 configd；pasteboard、WindowServer、securityd 明确拒绝；仅
    `audio = "full"` 放音频服务；仅 `display != "none"` 放 WindowServer
-   （`com.apple.windowserver.active`）；仅 GPU/设备/输入授权时放
-   `com.apple.MTLCompilerService` 与 IOKit）。
+   （`com.apple.windowserver.active`）；非 `untrusted` 的 display / `browser`
+   档额外放 LaunchServices/AppKit 启动服务与浏览器 mach name 前缀；仅
+   GPU/设备/输入授权时放 `com.apple.MTLCompilerService` 与 IOKit）。
 2. 网络：`net = "host"` 放 `network-outbound (remote ip)`、`network-inbound`、
    `network-bind`（TCP/UDP 可用，但任意宿主 Unix socket 默认不可达；mDNSResponder
    是唯一显式放行的 DNS socket）；`net = "none"` 拒绝全部网络操作。
 3. `(allow file-read*)`（默认可读），然后 `(deny file-write*)`（默认禁写），只放
    `/dev/null` 与 `/dev/tty`。
-4. `shared_caches`（`cache = "shared"` 时）与 `passthrough` 写授权，然后
-   `mask_read` 拒绝（读**和**写），然后执行面拒绝（写；二进制掩蔽还拒绝
-   `process-exec*`）。
-5. `rw` 写授权，然后**再次追加掩蔽拒绝**（宽泛的 rw 父目录绝不能重新打开被掩蔽子树）。
-6. boxpi state 目录整棵拒绝（读/写），只放本 key 的私有 HOME/TMPDIR/XDG_RUNTIME_DIR；
-   `narrow` 目标在掩蔽之后按 literal 放回（并放父目录 metadata 以供路径查找）。
-7. 容器 socket 两层都拒：运行时目录/socket 的 `file-read*/file-write*`，以及
+4. 宿主授权（`passthrough`、`shared_caches`、`ro`、`rw`）按由宽到窄排序（更具体者
+   生效），然后 `mask_read` 拒绝（读**和**写），然后执行面拒绝（写；二进制掩蔽还拒绝
+   `process-exec*`）。所以掩蔽永远压过所有宽授权。
+5. boxpi state 目录整棵拒绝（读/写），只放本 key 的私有 HOME/TMPDIR/XDG_RUNTIME_DIR；
+   `narrow_rebind` 目标（位于被掩蔽父目录内的文件）在掩蔽之后按 literal 放回，并在
+   父目录放 metadata 以供路径查找；只解除显式单文件掩蔽的 `narrow` 不追加写规则。
+6. 容器 socket 两层都拒：运行时目录/socket 的 `file-read*/file-write*`，以及
    socket 路径上的 `network-outbound`/`network-bind` literal。
 
 Seatbelt 差异（启动摘要都会打印 note）：
@@ -413,16 +460,20 @@ Seatbelt 差异（启动摘要都会打印 note）：
   WindowServer（不能开真实窗口；AppKit 仍可离屏渲染自己的视图），任何非
   `none` 值会放 `com.apple.windowserver.active` 以打开真实窗口；即使有
   display，pasteboard 仍明确拒绝。Screen Recording（全局桌面截图、
-  `screencapture`）仍由 macOS TCC 管控，profile 永不授予。LaunchServices
-  （`com.apple.coreservices.launchservicesd` / `open`）保持拒绝：放行会让盒内
-  进程请宿主启动未沙盒化的应用；需要 LaunchServices 才能跑的应用（例如
-  Firefox headless）在 macOS 上 fail closed，而不是削弱边界。
-- `devices = gpu`/`gpu-render`/`nvidia` 映射为 IOKit 设备访问 + Metal 着色器
+  `screencapture`）仍由 macOS TCC 管控，profile 永不授予。LaunchServices/AppKit
+  注册服务授予非 `untrusted` 的 display profile 与 `browser` 档（含 headless
+  浏览器），以便 GUI 应用和 Firefox 能注册（A16）；`untrusted` 保持拒绝，
+  RunningBoard/launch helper 服务也不授予，因此 `open`/`NSWorkspace` 启动宿主应用
+  fail closed。
+  Firefox 内层沙盒通过 `MOZ_DISABLE_*` 关闭，因为 Seatbelt 禁止嵌套
+  sandbox-init；外层 boxpi profile 仍是边界。
+- `devices = gpu`/`gpu-render`/`nvidia` 映射为宽泛 IOKit 设备访问 + Metal 着色器
   编译服务（`com.apple.MTLCompilerService`）；无需 display 即可做 Metal compute
-  与离屏渲染。macOS 无对应实现的设备类型（如 `snd`、手柄输入）fail closed
-  并打印 note。
-- seccomp（`std/strict/off`）、user namespace 与 systemd cgroup 限制都是 Linux
-  专属；在 macOS 上不授予任何能力（fail-closed），只剩 RLIMIT_CORE/FSIZE/NOFILE。
+  与离屏渲染。Seatbelt 无法按设备类过滤（打印 note）；`input = joystick` 与
+  `input = all` 在 macOS 上一样宽（IOKit HID）并打印 note。
+- seccomp（`std/strict/off`）、user namespace 与 systemd cgroup 配额都是 Linux
+  专属；在 macOS 上不授予任何能力（fail-closed），改用
+  RLIMIT_CORE/FSIZE/NOFILE/CPU/NPROC 加采样 RSS/私有 tmp watchdog。
 - `dbus = "portals"` 依赖 xdg-dbus-proxy/D-Bus；macOS 上不授予 session bus/portal
   能力并打印 note。
 - `sandbox-exec` 已被 Apple 标记弃用，但仍是包装任意二进制的唯一通用方式；嵌套
@@ -432,13 +483,17 @@ Seatbelt 差异（启动摘要都会打印 note）：
   `ro`、`rw`、`narrow`、共享缓存目录）会在私有 HOME 的相同相对路径建立 symlink（如
   `$HOME/.pi -> /Users/x/.pi`），让路径语义与 Linux 上 `$HOME/.pi` 指向宿主路径一致。
   已存在的容器本地条目会改名为 `<name>.boxpi-local` 而不是删除；`ro` 写入在宿主目标上仍以
-  EPERM 失败；`narrow` 目标在掩蔽之后获得 literal 读写放行。宿主 shell/git/cargo 配置（`~/.bashrc`、`~/.gitconfig`、
+  EPERM 失败；`narrow_rebind` 目标在掩蔽之后获得 literal 读写放行（仅解除单文件掩蔽
+  不加写规则）。宿主 shell/git/cargo 配置（`~/.bashrc`、`~/.gitconfig`、
   `~/.rustup`、`~/.cargo/config.toml` 等）存在时会以只读视图 symlink 进私有 HOME，
-  让工具链能解析但写入仍被拒；掩蔽规则也镜像到私有 HOME 路径，`cache = "shared"`
-  的缓存 symlink 可写而其中的掩蔽子树仍拒绝。
-- macOS 没有 cgroup/内存限制：`mem_max`、`tasks_max`、`cpu_quota` 与
-  `tmpfs_size` 是 Linux 专属并打印 note；RLIMIT_FSIZE/NOFILE/CORE 仍生效。
-  `net = "host"` 可达宿主 localhost 服务（A5 在两个平台都适用）。
+  让工具链能解析但写入仍被拒；执行面掩蔽也镜像到私有 HOME 路径，机密掩蔽只留在宿主
+  路径（全新私有 HOME 可创建自己的本地文件）；`cache = "shared"` 的缓存 symlink 可写
+  而其中的掩蔽子树仍拒绝。
+- macOS 没有 cgroup：`mem_max` 与 `tmpfs_size` 由 500ms 采样 watchdog 执行（进程树
+  RSS、私有 tmp / ephemeral HOME），`tasks_max` 映射为高于当前用户进程基线的 per-UID
+  `RLIMIT_NPROC`，`cpu_time` 映射为 `RLIMIT_CPU`，`fsize`/`nofile`/`core` rlimit
+  生效；`cpu_quota` 仅 Linux 并打印 note；没有总磁盘配额。`net = "host"` 可达宿主
+  localhost 服务（A5 在两个平台都适用）。
 
 ## 13. 验证矩阵（`boxpi probe <profile>`）
 
@@ -451,7 +506,9 @@ socket 不可达、`net=none` 连不上真实本地监听而 `net=host` 可以�
 `tools/macos_gpu_smoke.m`（真实 Metal compute dispatch + 离屏渲染读回）与
 `tools/macos_gui_smoke.m`（AppKit 窗口 + 自己视图 PNG 截图）：display profile 必须
 连上 WindowServer 并产出 PNG；`display = "none"` profile（含 `untrusted`）必须
-fail closed，不能连上 WindowServer。
+fail closed，不能连上 WindowServer。macOS 检查还会验证已应用的 rlimit（`CORE`、`FSIZE`、
+`NOFILE`、`CPU`、`NPROC`，并披露 per-UID 基线）。`browser` 档内 headless Firefox
+需产出截图，GUI Firefox 在 `--display wayland` 下需保持存活（A16）。
 
 **必须成功**：GPU 离屏自检（Linux 是 Vulkan compute dispatch + EGL readback；macOS 是
 Metal compute dispatch + 离屏渲染读回，`probe` 里一条）；读 `/etc/passwd`、
@@ -537,7 +594,10 @@ rc=1）。
 | M6 | `pbpaste` 宿主 vs `agent-gui` vs `agent` | 宿主 rc=0；两个盒内都 rc=1 → **display 不会暴露 pasteboard** |
 | M7 | `screencapture -x` 宿主 vs `agent-gui` | 两者都 rc=1（`could not create image from display`），因为本机宿主会话没有 Screen Recording 权限 → **Seatbelt 不授予全局截屏，TCC 不变** |
 | M8 | 六个 profile 全跑 `boxpi probe <profile>` + `boxpi doctor` | 每档 `all checks passed`（含新 Metal + GUI 检查），doctor `everything ready` |
-| M9 | 盒内 Firefox headless（`browser` / `agent-gui`） | 在 `_RegisterApplication` / `TransformProcessType` abort，因为 LaunchServices 被拒绝；补 `com.apple.coreservices.launchservicesd` 后可继续，但会暴露宿主应用启动，故保持拒绝并记录为 fail-closed 限制 |
+| M9 | 盒内 Firefox headless（`browser`）与 GUI（`browser --display wayland`） | headless `--screenshot` 完成并写出 5763 B PNG；GUI 进程在 10s 超时内保持存活（A16：`browser` 档放行 LaunchServices/AppKit 启动服务） |
+| M10 | `untrusted --mem 200M` 下申请 400 MiB | 采样 RSS watchdog 报告 `412M exceeded mem_max 200M`，rc=137 |
+| M11 | `untrusted`（512M）下向私有 TMPDIR 写 550 MiB | 私有 tmp watchdog 以 rc=137 杀掉（在 500ms 窗口内写完并退出的会被事后清理） |
+| M12 | `untrusted`（`tasks_max=256`）下 fork 循环 | `fork: Resource temporarily unavailable`（RLIMIT_NPROC = per-UID 基线 + 256），rc=128 |
 
 依赖检查：`xdg-dbus-proxy` **未安装**（`dbus=portals` 前需 `pacman -S
 xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位
@@ -546,8 +606,8 @@ xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位
 ## 未决（建议值，可否决）
 
 1. `untrusted` 档 `net` 默认 `none`（与"默认全 host"不冲突：默认值按档位走）。
-2. `agent` 档 `rw` 只加 `--cwd`，不整目录开放（`~/Projects` 整体可写 = agent 能改任意
-   项目源码）。
+2. `agent` / `agent-gui` 档 `rw` 只自动加 `--cwd`，不整目录开放（`~/Projects` 整体可写 =
+   agent 能改任意项目源码）。
 3. 资源上限 v1 是否就上 `systemd-run --user --scope`（结论：是，见 §6.7）。
 
 ## 14. 实现状态（对照本文）
@@ -564,7 +624,7 @@ xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位
 | audio=full、input=joystick、gpu/snd/nvidia | 已实现 | 手柄按 udev db + 节点存在性筛 |
 | GPU 离屏自检（真 dispatch + 真 readback） | 已实现 | Linux `tools/gpu_smoke.c`（Vulkan/EGL）；macOS `tools/macos_gpu_smoke.m`（Metal compute/offscreen + MTLCompilerService gate）；进 `probe` 与 `doctor` |
 | `examples/apps/*.toml` + `note` 字段 | 已实现 | chromium / ffmpeg / firefox / llama-cli / clinfo 模板 |
-| 资源上限（scope + tmpfs size + rlimit） | 已实现 | 见 §6.7；`probe` 校验 cgroup 值 |
+| 资源上限（scope + tmpfs size + rlimit） | 已实现 | Linux cgroup scope + tmpfs + rlimit；macOS NPROC/CPU/FSIZE/NOFILE/CORE rlimit + 采样 RSS/私有 tmp watchdog；`probe` 校验生效值（§6.7） |
 | `browser` 档（userns=allow + seccomp=off） | 已实现 | chromium/firefox 自带沙盒可用（E42/E43） |
 | `agent-gui` profile + `--display` / `--device` | 已实现 | display 一并带出剪贴板风险，摘要里说明 |
 | 桌面与 Game Mode 两种会话 | 已实现 | socket 名不同（`wayland-N` / `gamescope-N`），嵌套 X 两种都验过 |
@@ -574,6 +634,7 @@ xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位
 | `boxpi learn`（自动推导 apps） | **未实现** | 下一步 |
 | probe / doctor / du / forget / 审计日志 | 已实现 | |
 | `audio` 仅输出模式 | **未实现** | A4 |
-| seatbelt 后端 | 已实现 | macOS：SBPL deny-default profile、私有 dir-persist/临时 HOME（含宿主授权 symlink 与只读工具链视图）、mask/exec/rw/passthrough/narrow/共享缓存映射、macOS 机密与执行面掩蔽、容器 socket 文件+Unix 网络双层拒绝、env -i 白名单、GPU（IOKit + MTLCompilerService）与 display（WindowServer，pasteboard 仍拒绝）映射、AppKit GUI/截图探针；Linux 专属能力打印 note |
+| seatbelt 后端 | 已实现 | macOS：SBPL deny-default profile、私有 dir-persist/ephemeral HOME（含宿主授权 symlink 与只读工具链视图）、mask/exec/rw/passthrough/ro/narrow/共享缓存映射、macOS 机密与执行面掩蔽、容器 socket 文件+Unix 网络双层拒绝、env -i 白名单、GPU（IOKit + MTLCompilerService）与 display（WindowServer + GUI/LaunchServices 启动，pasteboard/securityd/TCC 仍拒绝）映射、browser 档关闭 Firefox 内层沙盒、AppKit GUI/截图探针、rlimit + 采样 watchdog；Linux 专属能力打印 note |
+| `rw`/`narrow` 加固 | 已实现 | `rw`/`passthrough`/`ro` 拒绝 `/`、`$HOME`、祖先与共享临时/系统根；`narrow` 必须是已存在、确实被掩蔽的普通文件，按路径分量与 symlink 目标拒绝机密目录树，且只有 rebind 掩蔽父目录内的文件时才在 macOS 追加写规则 |
 | 按 profile 共享包缓存 | 已实现 | `cache = "private" | "shared"`；白名单在 `SHARED_CACHE_DIRS`；`agent`/`agent-gui` 共享，其余私有；启动摘要会打印共享缓存 |
 | 32 位载荷的 seccomp | 部分 | `std` 下不套用；`strict` 直接杀 |

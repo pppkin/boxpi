@@ -11,5 +11,7 @@ mask_exec = "sudo"
 rw = []
 mem_max = "2G"
 tasks_max = 256
+cpu_time = 600
+nofile = 1024
 tmpfs_size = "512M"
 fsize = "1G"

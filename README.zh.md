@@ -51,7 +51,7 @@ boxpi 不发明隔离机制：Linux 上隔离由 bubblewrap 负责，macOS 上�
 |---|---|
 | 读 | 全部可读，减去机密清单 |
 | 写 | 进 overlay upper 或 `rw` 授权；宿主 `$HOME` 不被触碰 |
-| 机密 | `~/.ssh`、`~/.gnupg`、`~/.aws` … 在盒内**内容为空** |
+| 机密 | `~/.ssh`、`~/.gnupg`、`~/.aws` … 在 Linux 盒内**内容为空**；macOS Seatbelt 没有清空原语，改为读取 EPERM |
 | 执行面 | rc 文件 / autostart / systemd user unit 可读，写入失败或消失 |
 | IPC | 无 session dbus、无 docker/podman socket、无 `sudo`/`pkexec`、无 `uinput` |
 | 内核面 | 新 pid/ipc/net/uts/user ns、`CapEff=0`、关嵌套 userns、seccomp 砍掉 `ptrace`/`keyctl`/`mount`/`open_by_handle_at` |
@@ -112,7 +112,7 @@ Metal kernel、dispatch 并离屏渲染读回）。macOS 还会额外跑 AppKit 
 | `rw` | 普通可写授权（数据目录）。嵌套的 `ro`/`rw` 按路径深度排序，更具体的那条生效 |
 | `devices` | 追加设备（只能加） |
 | `env` | 追加环境变量（字面量，展开 `~/`，不继承宿主） |
-| `narrow` + `reason` | app 作用域解封默认机密掩蔽：必须具名到文件、必须写理由，私钥类永不可解封 |
+| `narrow` + `reason` | app 作用域解封默认机密掩蔽：必须是已存在的、确实被掩蔽的普通文件，必须写理由，身份/凭据目录树永不可解封 |
 
 ```toml
 # ~/.config/boxpi/apps/pi.toml
@@ -141,13 +141,16 @@ Homebrew/pnpm 缓存等）以宿主持久可写方式共享（macOS 私有 HOME 
 
 ## 资源上限
 
-| 层 | 兜住 | 怎么设 |
-|---|---|---|
-| `systemd-run --user --scope`：`MemoryMax` / `MemorySwapMax=0` / `TasksMax` / `CPUQuota` | 内存、fork bomb、CPU | profile 的 `mem_max`/`tasks_max`/`cpu_quota`，或 `--mem/--tasks/--cpu` |
-| bwrap `--size` 作用于 `/tmp`、`/var/tmp` | 临时目录被写满 | profile 的 `tmpfs_size` |
-| `RLIMIT_FSIZE` / `RLIMIT_CORE=0` / `RLIMIT_NOFILE` | 单个巨型文件、core dump、fd 耗尽 | profile 的 `fsize`/`nofile` |
+| 层 | 平台 | 兜住 | 怎么设 |
+|---|---|---|---|
+| `systemd-run --user --scope`：`MemoryMax` / `MemorySwapMax=0` / `TasksMax` / `CPUQuota` | Linux | 内存、fork bomb、CPU | profile 的 `mem_max`/`tasks_max`/`cpu_quota`，或 `--mem/--tasks/--cpu` |
+| bwrap `--size` 作用于 `/tmp`、`/var/tmp` | Linux | 临时目录被写满 | profile 的 `tmpfs_size` |
+| `RLIMIT_FSIZE` / `RLIMIT_CORE=0` / `RLIMIT_NOFILE` / `RLIMIT_CPU` | 双端 | 单个巨型文件、core dump、fd 耗尽、单进程 CPU 时间 | profile 的 `fsize`/`nofile`/`cpu_time` |
+| `RLIMIT_NPROC`（当前用户进程基线 + `tasks_max`） | macOS | fork/进程爆炸 | profile 的 `tasks_max` |
+| 父进程 500ms 采样 watchdog 盯 RSS 与私有 tmp / ephemeral HOME | macOS | 内存与私有临时目录增长（无 cgroup/配额） | profile 的 `mem_max`/`tmpfs_size` |
 
-默认值：`untrusted` 2G/256/512M/1G；`agent*` / `browser` / `productivity`
+默认值：`untrusted` 2G/256 tasks/512M tmp/1G fsize，另加
+`cpu_time=600`/`nofile=1024`；`agent*` / `browser` / `productivity`
 12G/2048/2G/8G；`game` 不限。`MemorySwapMax=0` 是必须的：本机开着 zram，只设
 `MemoryMax` 时 4G 申请能成功。终止不是即时的 —— 取决于 `systemd-oomd`
 （SIGTERM → 143）还是内核 OOM killer（SIGKILL → 137）。
@@ -161,10 +164,13 @@ Linux：`bwrap`（bubblewrap）、非特权 user namespace（建议内核 ≥ 6.
 macOS：系统自带的 `/usr/bin/sandbox-exec`（Seatbelt）与 `/usr/bin/env`。
 macOS 没有 overlayfs、mount/pid/net namespace、seccomp、Wayland/X11 或 systemd cgroup，
 所以 `home = "overlay-persist"` 映射为 `dir-persist`，对被掩蔽/执行面路径的写入以
-EPERM 失败而不是"写消失"，资源限制仅剩 rlimit。`devices` 的 GPU 授权映射为 IOKit +
-Metal 着色器编译服务（compute/离屏渲染不需要 display）；`display != none` 映射为
-WindowServer 连接，但 pasteboard 仍拒绝，全局截屏仍由 TCC Screen Recording 管控。每条
-映射都会打印在启动摘要里并由 `boxpi probe` 重新验证。
+EPERM 失败而不是"写消失"，资源限制是 rlimit 加 500ms 采样的 RSS/私有 tmp watchdog。
+`devices` 的 GPU 授权映射为 IOKit + Metal 着色器编译服务（compute/离屏渲染不需要
+display）；`display != none` 映射为 WindowServer 连接加 LaunchServices/AppKit 启动
+服务（`browser` 档即使 headless 也会拿到这些服务），但 pasteboard/securityd 仍拒绝，
+全局截屏仍由 TCC Screen Recording 管控。Firefox 内层沙盒因 Seatbelt 禁止嵌套
+sandbox-init 而通过 `MOZ_DISABLE_*` 关闭（A16）。每条映射都会打印在启动摘要里并由
+`boxpi probe` 重新验证。
 
 `boxpi doctor` 会把依赖标成 ok / MISSING（Linux 专属能力在 macOS 上标 INFO）。
 
@@ -196,7 +202,10 @@ src/doctor.rs          依赖与能力探测
   启动时清空的全新私有 HOME；真实 `$HOME` 永不变可写。被掩蔽路径读取以 EPERM 失败
   （不是空内容），执行面写入以 EPERM 失败；Wayland/X11/dbus-portals/seccomp/userns
   是 Linux 专属，在 macOS 上不授予任何能力（各自打印说明）。容器 socket 在文件层与
-  Unix socket 网络层都被拒绝。
+  Unix socket 网络层都被拒绝。资源限制使用 NPROC/CPU/FSIZE/NOFILE/CORE rlimit 加
+  采样的 RSS/私有 tmp watchdog；`cpu_quota` 仍只在 Linux 生效。非 ephemeral 运行可写
+  每用户 Darwin 临时目录（Foundation 工具忽略 TMPDIR）；`overlay-ephemeral` 永远拿不到
+  这个宿主写授权。
 - `dbus = "portals"` 放行 FileChooser/OpenURI/Settings/Notification/Inhibit/
   ProxyResolver/Request。ScreenCast、RemoteDesktop、InputCapture、Location、
   Camera 永不放行。
@@ -212,9 +221,13 @@ src/doctor.rs          依赖与能力探测
   控制，`untrusted` 无设备）、display profile 可开 AppKit 窗口并渲染自己视图 PNG、
   `display = "none"` 对 WindowServer fail closed。即使有 display，pasteboard 仍不可达；
   全局桌面截图（`screencapture`）仍需 TCC Screen Recording，boxpi 永不代授。
-  LaunchServices（`open` / `launchservicesd`）保持拒绝，避免盒内进程请宿主启动
-  未沙盒化应用；需要它的应用（例如 Firefox headless）在 macOS 上 fail closed。
-- macOS Seatbelt 没有 cgroup 内存/任务/CPU 限制：`mem_max`/`tasks_max`/
-  `cpu_quota` 与 `tmpfs_size` 是 Linux 专属并打印 note；`fsize`/`nofile`/`core`
-  rlimit 仍然生效。`net = "host"` 下可达宿主 localhost 服务（与 Linux 的 A5 相同）；
-  跑不信任程序用 `net = "none"`。
+  LaunchServices/AppKit 启动服务授予非 `untrusted` 的 display profile 与 `browser`
+  档（含 headless 浏览器；接受缺口 A16：盒内代码可以请宿主打开应用；不信任程序请留在
+  `untrusted`）。Firefox 内层沙盒通过 `MOZ_DISABLE_*` 关闭，因为 Seatbelt 禁止嵌套
+  sandbox-init。`browser` 档的 Firefox headless 截图与 GUI 进程存活已实测。
+- macOS 没有 cgroup/内存配额：`mem_max` 与 `tmpfs_size` 由 500ms 采样父进程 watchdog
+  执行（进程树 RSS、私有 tmp / ephemeral HOME），`tasks_max` 映射为高于当前用户进程
+  基线的 per-UID `RLIMIT_NPROC`，`cpu_time` 映射为 `RLIMIT_CPU`，`fsize`/`nofile`/
+  `core` rlimit 生效。没有总磁盘配额；`cpu_quota` 仅 systemd 支持并在启动时打印 note。
+  `net = "host"` 下可达宿主 localhost 服务（与 Linux 的 A5 相同）；跑不信任程序用
+  `net = "none"`。

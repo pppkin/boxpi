@@ -179,6 +179,9 @@ pub struct Profile {
     /// CPUQuota of the systemd scope (percent)
     #[serde(default)]
     pub cpu_quota: u32,
+    /// Per-process CPU time limit in seconds (RLIMIT_CPU; 0 = unlimited)
+    #[serde(default)]
+    pub cpu_time: u64,
     /// Size of the tmpfs mounted on /tmp and /var/tmp, e.g. "512M"
     #[serde(default)]
     pub tmpfs_size: String,
@@ -406,20 +409,118 @@ pub const SHARED_CACHE_DIRS: &[&str] = &[
     "~/Library/pnpm/store",
 ];
 
-/// Never unmaskable via `narrow`: unmasking these hands over an identity.
+/// Never unmaskable via `narrow`: unmasking anything in these trees hands over
+/// an identity, browser profile, keychain or credential store. Checking any
+/// ancestor component (not only the leaf filename) prevents `narrow` from
+/// opening `~/.ssh/config` or a nested credential file.
 fn hard_secret(p: &Path) -> bool {
     let s = p.to_string_lossy();
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    name.starts_with("id_")
+    // Directory roots themselves (e.g. the literal path `~/.ssh` before a
+    // trailing slash exists) are also hard secrets: narrowing anything below
+    // them is forbidden even when the leaf filename is benign or the directory
+    // is reached through a symlink.
+    let parts: Vec<&str> = p
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(x) => x.to_str(),
+            _ => None,
+        })
+        .collect();
+    if parts.iter().any(|c| {
+        matches!(
+            *c,
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".azure"
+                | ".kube"
+                | ".pki"
+                | ".password-store"
+                | ".mozilla"
+                | ".thunderbird"
+                | ".bitcoin"
+                | ".electrum"
+                | "keyrings"
+                | "private-keys-v1.d"
+        )
+    }) || parts.windows(2).any(|w| {
+        matches!(
+            w,
+            [".config", "gh"]
+                | [".config", "gcloud"]
+                | [".config", "rclone"]
+                | [".config", "discord"]
+                | [".config", "signal"]
+        )
+    })
+    {
+        return true;
+    }
+    if name.starts_with("id_")
         || name.ends_with(".pem")
         || name.ends_with(".key")
         || name == "key4.db"
         || name == "logins.json"
-        || s.contains("/private-keys-v1.d")
-        || s.contains("/.password-store")
-        || s.contains("/keyrings")
+        || s.contains("/private-keys-v1.d/")
+        || s.contains("/.password-store/")
+        || s.contains("/keyrings/")
         || s.contains("/.aws/credentials")
         || s.contains("/.gnupg/")
+        || s.contains("/.config/gh/")
+        || s.contains("/.config/gcloud/")
+        || s.contains("/.config/rclone/")
+        || s.contains("/.config/git/credentials")
+        || s.contains("/.docker/config.json")
+        || s.contains("/.ssh/")
+        || s.contains("/.steam/steam/config/")
+        || s.contains("/.local/share/Steam/config/")
+        || s.contains("/.local/share/TelegramDesktop/tdata")
+        || s.contains("/Library/Keychains/")
+        || s.contains("/Library/Safari/")
+        || s.contains("/Library/Messages/")
+        || s.contains("/Library/Mail/")
+        || s.contains("/Library/Cookies/")
+        || s.contains("/Library/Application Support/Google/Chrome/")
+        || s.contains("/Library/Application Support/Firefox/")
+        || s.contains("/Library/Application Support/Chromium/")
+        || s.contains("/Library/Application Support/BraveSoftware/")
+        || s.contains("/Library/Application Support/Mozilla/")
+        || s.contains("/Library/Application Support/Signal/")
+        || s.contains("/Library/Application Support/discord/")
+        || s.contains("/Library/Application Support/Telegram Desktop/")
+        || s.contains("/Library/Application Support/Slack/")
+        || s.contains("/Library/Application Support/Bitcoin/")
+        || s.contains("/Library/Application Support/Electrum/")
+        || s.contains("/Library/Application Support/Claude/")
+    {
+        return true;
+    }
+    p.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(
+                ".ssh"
+                    | ".gnupg"
+                    | ".aws"
+                    | ".azure"
+                    | ".pki"
+                    | ".kube"
+                    | ".password-store"
+                    | ".docker"
+                    | ".mozilla"
+                    | ".thunderbird"
+                    | ".bitcoin"
+                    | ".electrum"
+                    | "keyrings"
+                    | "BraveSoftware"
+                    | "chromium"
+                    | "TelegramDesktop"
+                    | "discord"
+                    | "signal"
+            )
+        )
+    })
 }
 
 #[derive(Debug, Default, Clone)]
@@ -436,6 +537,7 @@ pub struct Overrides {
     pub mem: Option<String>,
     pub tasks: Option<u64>,
     pub cpu: Option<u32>,
+    pub cpu_time: Option<u64>,
     pub no_limits: bool,
     pub cwd_rw: bool,
 }
@@ -472,11 +574,14 @@ pub struct Spec {
     pub narrow_rebind: Vec<PathBuf>,
     pub env_extra: Vec<(String, String)>,
     pub rw: Vec<PathBuf>,
+    /// rw paths that were added automatically from the cwd by a profile.
+    pub auto_rw: Vec<PathBuf>,
     pub host_home: PathBuf,
     pub uid: u32,
     pub mem_max: u64,
     pub tasks_max: u64,
     pub cpu_quota: u32,
+    pub cpu_time: u64,
     pub tmpfs_size: u64,
     pub fsize: u64,
     pub nofile: u64,
@@ -546,6 +651,9 @@ impl Spec {
         if self.cpu_quota > 0 {
             lim.push(format!("cpu={}%", self.cpu_quota));
         }
+        if self.cpu_time > 0 {
+            lim.push(format!("cpu_time={}s", self.cpu_time));
+        }
         if self.tmpfs_size > 0 {
             lim.push(format!("tmpfs={}M", self.tmpfs_size / 1024 / 1024));
         }
@@ -555,7 +663,7 @@ impl Spec {
         if !lim.is_empty() {
             if macos {
                 v.push(format!(
-                    "resource limits (rlimit; mem/tasks/cpu/tmpfs are Linux-only): {}",
+                    "resource limits requested (see backend notes for what Seatbelt can enforce): {}",
                     lim.join(" ")
                 ));
             } else {
@@ -612,7 +720,9 @@ pub fn expand(p: &str) -> Vec<PathBuf> {
     let pat = tilde_expand(p);
     let name = match pat.file_name().and_then(|s| s.to_str()) {
         Some(n) => n.to_string(),
-        None => return Vec::new(),
+        // Root (`/`) and other paths without a final component still exist and
+        // must reach the protected-path guard instead of silently vanishing.
+        None => return canonical(&pat).into_iter().collect(),
     };
     if !name.contains('*') {
         return canonical(&pat).into_iter().collect();
@@ -671,6 +781,71 @@ fn risky_rw(p: &Path, home: &Path) -> bool {
         ]
         .iter()
         .any(|x| p.starts_with(x))
+}
+
+/// Explicit `rw`/`passthrough`/`ro` must not re-expose `/`, `$HOME` or an
+/// ancestor of `$HOME`, nor a shared temp/system root (Linux /tmp, macOS
+/// /private/tmp and /var/folders).
+fn protected_grant(p: &Path, home: &Path) -> bool {
+    if p == Path::new("/") || p == home || home.starts_with(p) {
+        return true;
+    }
+    [
+        "/tmp",
+        "/var/tmp",
+        "/dev",
+        "/proc",
+        "/run",
+        "/sys",
+        "/private/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    .iter()
+    .map(Path::new)
+    .any(|root| p == root || root.starts_with(p))
+}
+
+/// macOS `RLIMIT_NPROC` is a per-UID limit, not a per-sandbox one. The host
+/// user already owns hundreds of processes, so the requested `tasks_max` is a
+/// budget *above* that baseline (clamped below the current hard limit).
+#[cfg(target_os = "macos")]
+pub fn macos_user_process_count() -> u64 {
+    let uid = unsafe { libc::getuid() };
+    std::process::Command::new("ps")
+        .args(["-u", &uid.to_string(), "-o", "pid="])
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count() as u64
+        })
+        .unwrap_or(1)
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_nproc_limit(spec: &Spec) -> u64 {
+    if spec.tasks_max == 0 {
+        return 0;
+    }
+    let base = macos_user_process_count();
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let hard = unsafe {
+        if libc::getrlimit(libc::RLIMIT_NPROC, &mut rl) == 0 {
+            rl.rlim_max
+        } else {
+            u64::MAX
+        }
+    };
+    let desired = base.saturating_add(spec.tasks_max);
+    if hard == u64::MAX {
+        desired
+    } else {
+        desired.min(hard)
+    }
 }
 
 fn wildcard_eq(pat: &str, s: &str) -> bool {
@@ -828,24 +1003,39 @@ pub fn resolve(
 
     // ---- writable grants --------------------------------------------------
     let mut rw: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut auto_rw: Vec<PathBuf> = Vec::new();
     for p in profile
         .rw
         .iter()
         .chain(app.map(|a| a.rw.iter()).into_iter().flatten())
         .chain(ov.rw.iter())
     {
+        let raw = tilde_expand(p);
+        if protected_grant(&raw, &host_home) {
+            return Err(format!(
+                "rw cannot grant $HOME, /, an ancestor of $HOME, or a shared temp/system root ({}); grant a concrete child directory instead",
+                raw.display()
+            ));
+        }
         for x in expand(p) {
+            if protected_grant(&x, &host_home) {
+                return Err(format!(
+                    "rw cannot grant $HOME, /, an ancestor of $HOME, or a shared temp/system root ({}); grant a concrete child directory instead",
+                    x.display()
+                ));
+            }
             rw.insert(x);
         }
     }
-    if ov.cwd_rw || profile_name == "agent" {
+    let auto_cwd = ov.cwd_rw || matches!(profile_name, "agent" | "agent-gui");
+    if auto_cwd {
         if risky_rw(&cwd, &host_home) {
             eprintln!(
                 "boxpi: not taking rw from {} automatically (that would re-expose /tmp, /run or all of $HOME)",
                 cwd.display()
             );
-        } else {
-            rw.insert(cwd.clone());
+        } else if rw.insert(cwd.clone()) {
+            auto_rw.push(cwd.clone());
         }
     }
 
@@ -869,15 +1059,47 @@ pub fn resolve(
                     "app `{key}`: `narrow` requires a `reason` (why must these paths be unmasked)"
                 ));
             }
+            // Masked roots that are hard-secret trees (including symlinked
+            // `~/.ssh` targets) remain off-limits even if the narrow path names
+            // the symlink target directly.
+            let mut hard_mask_dirs: Vec<PathBuf> = Vec::new();
+            for pat in profile
+                .mask_read
+                .iter()
+                .chain(a.mask_read.iter())
+            {
+                if hard_secret(&tilde_expand(pat)) {
+                    hard_mask_dirs.extend(expand(pat).into_iter().filter(|x| x.is_dir()));
+                }
+            }
             for pat in &a.narrow {
-                for p in expand(pat) {
-                    if hard_secret(&p) {
+                let targets = expand(pat);
+                if targets.is_empty() {
+                    return Err(format!(
+                        "app `{key}`: narrow target {pat} does not exist (cannot unmask a missing path)"
+                    ));
+                }
+                for p in targets {
+                    if !p.is_file() {
                         return Err(format!(
-                            "refusing narrow {}: private keys / keychains are never unmaskable (hard blacklist)",
+                            "refusing narrow {}: narrow must name a concrete regular file, not a directory or special file",
                             p.display()
                         ));
                     }
-                    if mask_exec_dirs.contains(&p) || mask_exec_files.contains(&p) {
+                    let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                    if hard_secret(&tilde_expand(pat))
+                        || hard_secret(&p)
+                        || hard_secret(&real)
+                        || hard_mask_dirs.iter().any(|d| p.starts_with(d) || real.starts_with(d))
+                    {
+                        return Err(format!(
+                            "refusing narrow {}: private keys / keychains / credential stores are never unmaskable (hard blacklist)",
+                            p.display()
+                        ));
+                    }
+                    if mask_exec_files.contains(&p)
+                        || mask_exec_dirs.iter().any(|d| p == *d || p.starts_with(d))
+                    {
                         return Err(format!(
                             "refusing narrow {}: only secret-read masks can be undone; the exec surface stays read-only",
                             p.display()
@@ -887,14 +1109,15 @@ pub fn resolve(
                     mask_read_dirs.retain(|x| x != &p);
                     mask_read_files.retain(|x| x != &p);
                     let removed = mask_read_dirs.len() + mask_read_files.len() < before;
-                    // If a parent directory is still masked, the target must be bound
-                    // back even when the file was also listed explicitly (e.g. the
-                    // default mask lists ~/.pi/agent/auth.json *and* a profile masks
-                    // the whole ~/.pi). Otherwise nothing masked it in the first place.
-                    if mask_read_dirs.iter().any(|d| d != &p && p.starts_with(d)) {
+                    let parent_masked = mask_read_dirs.iter().any(|d| d != &p && p.starts_with(d));
+                    if !removed && !parent_masked {
+                        return Err(format!(
+                            "refusing narrow {}: path is not masked by the policy (nothing to unmask)",
+                            p.display()
+                        ));
+                    }
+                    if parent_masked {
                         narrow_rebind.push(p.clone());
-                    } else if !removed {
-                        eprintln!("boxpi: narrow {} was not masked anyway (harmless)", p.display());
                     }
                     narrow.push(p);
                 }
@@ -910,10 +1133,17 @@ pub fn resolve(
         .flatten()
         .chain(ov.passthrough.iter())
     {
+        let raw = tilde_expand(p);
+        if protected_grant(&raw, &host_home) {
+            return Err(format!(
+                "passthrough cannot be $HOME, an ancestor of it, or a shared temp/system root ({}): that disables the overlay",
+                raw.display()
+            ));
+        }
         for x in expand(p) {
-            if x == host_home || host_home.starts_with(&x) {
+            if protected_grant(&x, &host_home) {
                 return Err(format!(
-                    "passthrough cannot be $HOME or an ancestor of it ({}): that disables the overlay",
+                    "passthrough cannot be $HOME, an ancestor of it, or a shared temp/system root ({}): that disables the overlay",
                     x.display()
                 ));
             }
@@ -931,10 +1161,17 @@ pub fn resolve(
         .flatten()
         .chain(ov.ro.iter())
     {
+        let raw = tilde_expand(p);
+        if protected_grant(&raw, &host_home) {
+            return Err(format!(
+                "ro cannot be $HOME, an ancestor of it, or a shared temp/system root ({}): that hides the sandbox HOME",
+                raw.display()
+            ));
+        }
         for x in expand(p) {
-            if x == host_home || host_home.starts_with(&x) {
+            if protected_grant(&x, &host_home) {
                 return Err(format!(
-                    "ro cannot be $HOME or an ancestor of it ({}): that hides the sandbox HOME",
+                    "ro cannot be $HOME, an ancestor of it, or a shared temp/system root ({}): that hides the sandbox HOME",
                     x.display()
                 ));
             }
@@ -1019,12 +1256,13 @@ pub fn resolve(
     }
 
     let uid = unsafe { libc::getuid() };
-    let (mut mem_max, mut tmpfs_size, mut fsize, mut tasks_max, mut cpu_quota, mut nofile) = (
+    let (mut mem_max, mut tmpfs_size, mut fsize, mut tasks_max, mut cpu_quota, mut cpu_time, mut nofile) = (
         parse_size(ov.mem.as_deref().unwrap_or(&profile.mem_max))?,
         parse_size(&profile.tmpfs_size)?,
         parse_size(&profile.fsize)?,
         ov.tasks.unwrap_or(profile.tasks_max),
         ov.cpu.unwrap_or(profile.cpu_quota),
+        ov.cpu_time.unwrap_or(profile.cpu_time),
         profile.nofile,
     );
     if ov.no_limits {
@@ -1033,6 +1271,7 @@ pub fn resolve(
         fsize = 0;
         tasks_max = 0;
         cpu_quota = 0;
+        cpu_time = 0;
         nofile = 0;
     }
 
@@ -1061,11 +1300,13 @@ pub fn resolve(
         narrow_rebind,
         env_extra,
         rw: rw.into_iter().collect(),
+        auto_rw,
         host_home,
         uid,
         mem_max,
         tasks_max,
         cpu_quota,
+        cpu_time,
         tmpfs_size,
         fsize,
         nofile,
@@ -1105,6 +1346,9 @@ mod tests {
         assert!(hard_secret(Path::new("/home/x/.local/share/keyrings/login.keyring")));
         assert!(hard_secret(Path::new("/home/x/.aws/credentials")));
         assert!(hard_secret(Path::new("/home/x/.mozilla/key4.db")));
+        assert!(hard_secret(Path::new("/home/x/.ssh/config")));
+        assert!(hard_secret(Path::new("/home/x/.config/gh/hosts.yml")));
+        assert!(hard_secret(Path::new("/Users/x/Library/Application Support/Firefox/profiles.ini")));
         // Credentials/config files are not on the hard blacklist (app scope + reason govern them)
         assert!(!hard_secret(Path::new("/home/x/.pi/agent/auth.json")));
         assert!(!hard_secret(Path::new("/home/x/.cache/opencode-console/config.json")));
@@ -1149,7 +1393,63 @@ mod tests {
         };
         assert!(resolve("agent", &p, Some(&hard), "k", cmd, d.clone(), &ov).is_err());
 
+        // directory -> refused even with a reason
+        let dir = d.join("secretdir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pdir = base_profile();
+        pdir.mask_read = vec![dir.display().to_string()];
+        let dir_app = AppOverride {
+            reason: "test".into(),
+            narrow: vec![dir.display().to_string()],
+            ..Default::default()
+        };
+        assert!(resolve("agent", &pdir, Some(&dir_app), "k", vec!["/bin/true".into()], d.clone(), &ov).is_err());
+
+        // a file inside a hard-secret tree (even a benign leaf) -> refused
+        let ssh = d.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        let ssh_cfg = ssh.join("config");
+        std::fs::write(&ssh_cfg, "x").unwrap();
+        let mut pssh = base_profile();
+        pssh.mask_read = vec![ssh.display().to_string(), ssh_cfg.display().to_string()];
+        let ssh_app = AppOverride {
+            reason: "test".into(),
+            narrow: vec![ssh_cfg.display().to_string()],
+            ..Default::default()
+        };
+        assert!(resolve("agent", &pssh, Some(&ssh_app), "k", vec!["/bin/true".into()], d.clone(), &ov).is_err());
+
+        // symlinked secret directory: naming the resolved target directly is
+        // still refused because the profile masked it as ~/.ssh
+        let real_ssh = d.join("real-ssh-target");
+        std::fs::create_dir_all(&real_ssh).unwrap();
+        let real_cfg = real_ssh.join("config");
+        std::fs::write(&real_cfg, "x").unwrap();
+        let ssh_link = d.join("ssh-link/.ssh");
+        std::fs::create_dir_all(ssh_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_ssh, &ssh_link).unwrap();
+        let mut plink = base_profile();
+        plink.mask_read = vec![ssh_link.display().to_string()];
+        let link_app = AppOverride {
+            reason: "test".into(),
+            narrow: vec![real_cfg.display().to_string()],
+            ..Default::default()
+        };
+        assert!(resolve("agent", &plink, Some(&link_app), "k", vec!["/bin/true".into()], d.clone(), &ov).is_err());
+
+        // a file that is not masked at all -> refused (nothing to unmask)
+        let loose_dir = scratch("narrow-loose");
+        let loose = loose_dir.join("loose.txt");
+        std::fs::write(&loose, "x").unwrap();
+        let loose_app = AppOverride {
+            reason: "test".into(),
+            narrow: vec![loose.display().to_string()],
+            ..Default::default()
+        };
+        assert!(resolve("agent", &p, Some(&loose_app), "k", vec!["/bin/true".into()], d.clone(), &ov).is_err());
+
         let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&loose_dir);
     }
 
     #[test]
@@ -1161,6 +1461,46 @@ mod tests {
         };
         let err = resolve("agent", &p, None, "k", vec!["/bin/true".into()], home_dir(), &ov);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn rw_rejects_home_root_and_shared_temp() {
+        let p = base_profile();
+        let cmd = vec!["/bin/true".into()];
+        for bad in ["~", "/", "/tmp", "/var/tmp", "/run"] {
+            let ov = Overrides {
+                rw: vec![bad.into()],
+                ..Default::default()
+            };
+            let r = resolve("agent", &p, None, "k", cmd.clone(), home_dir(), &ov);
+            assert!(r.is_err(), "rw {bad} should be rejected: {r:?}");
+        }
+        // A concrete child directory is fine.
+        let d = scratch("rw-child");
+        let ov = Overrides {
+            rw: vec![d.display().to_string()],
+            ..Default::default()
+        };
+        let spec = resolve("untrusted", &p, None, "k", cmd, d.clone(), &ov).unwrap();
+        assert!(spec.rw.contains(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn agent_profiles_mark_auto_cwd_rw() {
+        let cmd = vec!["/bin/true".into()];
+        let cwd = std::env::current_dir().unwrap();
+        for name in ["agent", "agent-gui"] {
+            let (_, text) = BUILTIN_PROFILES.iter().find(|(n, _)| *n == name).unwrap();
+            let p: Profile = toml::from_str(text).unwrap();
+            let spec = resolve(name, &p, None, "k", cmd.clone(), cwd.clone(), &Overrides::default()).unwrap();
+            assert_eq!(spec.auto_rw, vec![cwd.clone()]);
+            assert!(spec.rw.contains(&cwd));
+        }
+        let (_, text) = BUILTIN_PROFILES.iter().find(|(n, _)| *n == "untrusted").unwrap();
+        let p: Profile = toml::from_str(text).unwrap();
+        let spec = resolve("untrusted", &p, None, "k", cmd, cwd, &Overrides::default()).unwrap();
+        assert!(spec.auto_rw.is_empty());
     }
 
     #[test]
@@ -1245,6 +1585,10 @@ mod tests {
         let (_, untrusted) = BUILTIN_PROFILES.iter().find(|(n, _)| *n == "untrusted").unwrap();
         let u: Profile = toml::from_str(untrusted).unwrap();
         assert_eq!(u.cache, CacheMode::Private);
+        assert_eq!(u.cpu_time, 600);
+        assert_eq!(u.nofile, 1024);
+        let (_, agent_gui) = BUILTIN_PROFILES.iter().find(|(n, _)| *n == "agent-gui").unwrap();
+        let _: Profile = toml::from_str(agent_gui).unwrap();
         let no_cache = "home = \"ro\"\ndisplay = \"none\"\ndbus = \"none\"\naudio = \"none\"\ninput = \"none\"\nnet = \"host\"\nseccomp = \"std\"\n";
         assert_eq!(toml::from_str::<Profile>(no_cache).unwrap().cache, CacheMode::Private);
         let bad_cache = format!("{no_cache}cache = \"sometimes\"\n");

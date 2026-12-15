@@ -60,7 +60,7 @@ it shows up in a diff.
 |---|---|
 | Read | everything, minus the secret list |
 | Write | into the overlay upper or an `rw` grant; host `$HOME` untouched |
-| Secrets | `~/.ssh`, `~/.gnupg`, `~/.aws`, … are **empty** inside |
+| Secrets | `~/.ssh`, `~/.gnupg`, `~/.aws`, … are **empty** on Linux; on macOS reads fail with EPERM (Seatbelt has no blanking primitive) |
 | Exec surface | rc files / autostart / systemd user units readable, writes fail or vanish |
 | IPC | no session dbus, no docker/podman socket, no `sudo`/`pkexec`, no `uinput` |
 | Kernel | new pid/ipc/net/uts/user ns, `CapEff=0`, nested userns off, seccomp cuts `ptrace`/`keyctl`/`mount`/`open_by_handle_at` |
@@ -124,7 +124,7 @@ An `apps/<program>.toml` file is a **compatibility patch, not a profile**:
 | `rw` | ordinary writable grant (data dirs). Nested `ro`/`rw` paths are ordered by depth, so the more specific path wins |
 | `devices` | additional devices (add only) |
 | `env` | extra env vars (literals, `~/` expanded, never inherited) |
-| `narrow` + `reason` | app-scoped unmasking of a default secret mask: must name a file, must justify it, identity material is never unmaskable |
+| `narrow` + `reason` | app-scoped unmasking of a default secret mask: must name an existing, actually-masked regular file, must justify it, and identity/credential trees are never unmaskable |
 
 ```toml
 # ~/.config/boxpi/apps/pi.toml
@@ -155,13 +155,16 @@ whole directory) or `narrow` (unmask one file) is how you opt out.
 
 ## Resource limits
 
-| Layer | Catches | Set by |
-|---|---|---|
-| `systemd-run --user --scope`: `MemoryMax` / `MemorySwapMax=0` / `TasksMax` / `CPUQuota` | memory, fork bombs, CPU | profile `mem_max`/`tasks_max`/`cpu_quota`, or `--mem/--tasks/--cpu` |
-| bwrap `--size` on `/tmp`, `/var/tmp` | temp dirs filling up | profile `tmpfs_size` |
-| `RLIMIT_FSIZE` / `RLIMIT_CORE=0` / `RLIMIT_NOFILE` | one huge file, core dumps, fd exhaustion | profile `fsize`/`nofile` |
+| Layer | Platform | Catches | Set by |
+|---|---|---|---|
+| `systemd-run --user --scope`: `MemoryMax` / `MemorySwapMax=0` / `TasksMax` / `CPUQuota` | Linux | memory, fork bombs, CPU | profile `mem_max`/`tasks_max`/`cpu_quota`, or `--mem/--tasks/--cpu` |
+| bwrap `--size` on `/tmp`, `/var/tmp` | Linux | temp dirs filling up | profile `tmpfs_size` |
+| `RLIMIT_FSIZE` / `RLIMIT_CORE=0` / `RLIMIT_NOFILE` / `RLIMIT_CPU` | both | one huge file, core dumps, fd exhaustion, per-process CPU time | profile `fsize`/`nofile`/`cpu_time` |
+| `RLIMIT_NPROC` (per-UID baseline + `tasks_max`) | macOS | fork/process explosion | profile `tasks_max` |
+| sampled parent watchdog (500 ms) on RSS and private tmp / ephemeral HOME | macOS | memory and private-tmp growth (no cgroup/quota) | profile `mem_max`/`tmpfs_size` |
 
-Defaults: `untrusted` 2G/256/512M/1G; `agent*` / `browser` / `productivity`
+Defaults: `untrusted` 2G/256 tasks/512M tmp/1G fsize plus
+`cpu_time=600`/`nofile=1024`; `agent*` / `browser` / `productivity`
 12G/2048/2G/8G; `game` unlimited. `MemorySwapMax=0` matters: with zram on, a
 bare `MemoryMax` lets a 4G allocation succeed. Termination is not instant — it
 depends on `systemd-oomd` (SIGTERM → 143) or the kernel OOM killer
@@ -177,11 +180,14 @@ macOS: the built-in `/usr/bin/sandbox-exec` (Seatbelt) and `/usr/bin/env`.
 macOS has no overlayfs, mount/pid/net namespaces, seccomp, Wayland/X11 or
 systemd cgroups, so `home = "overlay-persist"` maps to `dir-persist`, writes to
 masked/exec-surface paths fail with EPERM instead of vanishing, and resource
-limits are rlimit-only. `devices` GPU grants map to IOKit + Metal shader compiler
-access (compute/offscreen rendering works without a display); `display != none`
-maps to a WindowServer connection while the pasteboard stays denied and Screen
-Recording remains gated by TCC. Every mapping is printed in the launch summary
-and reported by `boxpi probe`.
+limits are rlimits plus a sampled RSS/private-tmp watchdog. `devices` GPU grants
+map to IOKit + Metal shader compiler access (compute/offscreen rendering works
+without a display); `display != none` maps to a WindowServer connection plus the
+LaunchServices/AppKit bootstrap services (and the `browser` profile gets them
+even headless) while the pasteboard/securityd stay denied and Screen Recording
+remains gated by TCC. Firefox's inner sandbox is disabled via `MOZ_DISABLE_*`
+because Seatbelt forbids nested sandbox-init (A16). Every mapping is printed in
+the launch summary and reported by `boxpi probe`.
 
 `boxpi doctor` marks each dependency ok / MISSING (and Linux-only capabilities
 as INFO on macOS).
@@ -215,7 +221,11 @@ src/doctor.rs          dependency and capability probe
   never made writable. Masked paths fail reads with EPERM (not empty content),
   exec-surface writes fail with EPERM, Wayland/X11/dbus-portals/seccomp/userns
   are Linux-only and grant nothing on macOS (each prints a note). Container
-  sockets are denied at both the file and Unix-socket network layers.
+  sockets are denied at both the file and Unix-socket network layers. Resource
+  limits use NPROC/CPU/FSIZE/NOFILE/CORE rlimits plus the sampled RSS/private-tmp
+  watchdog; `cpu_quota` stays Linux-only. Non-ephemeral runs can write the
+  per-user Darwin temp dir (Foundation tools ignore TMPDIR); `overlay-ephemeral`
+  runs never get that host write grant.
 - `dbus = "portals"` allows FileChooser/OpenURI/Settings/Notification/Inhibit/
   ProxyResolver/Request. ScreenCast, RemoteDesktop, InputCapture, Location and
   Camera are never allowed.
@@ -235,10 +245,17 @@ src/doctor.rs          dependency and capability probe
   own-view screenshot for display profiles, fail-closed WindowServer for
   `display = "none"`. Pasteboard remains unreachable even with a display;
   global desktop capture (`screencapture`) still needs TCC Screen Recording and
-  is never granted by boxpi. LaunchServices (`open` / `launchservicesd`) stays
-  denied so in-box code cannot ask the host to launch unsandboxed apps; apps
-  that require it (e.g. Firefox headless) fail closed on macOS.
-- macOS Seatbelt has no cgroup/memory limits: `mem_max`/`tasks_max`/`cpu_quota`
-  and `tmpfs_size` are Linux-only and print a note; `fsize`/`nofile`/`core`
-  rlimits still apply. With `net = "host"`, host localhost services are
-  reachable (same A5 as Linux); use `net = "none"` for untrusted programs.
+  is never granted by boxpi. LaunchServices/AppKit bootstrap services are
+  granted to non-`untrusted` display profiles and the `browser` profile
+  (including headless browsers — accepted gap A16: in-box code can ask the host
+  to open applications; keep untrusted binaries in `untrusted`). Firefox's
+  inner sandbox is disabled via `MOZ_DISABLE_*` because Seatbelt forbids nested
+  sandbox-init. Headless Firefox screenshot and GUI Firefox liveness were
+  verified in the `browser` profile.
+- macOS has no cgroup/memory quota: `mem_max` and `tmpfs_size` use a sampled
+  500 ms parent watchdog (process-tree RSS and private tmp / ephemeral HOME),
+  `tasks_max` maps to per-UID `RLIMIT_NPROC` above the current user-process
+  baseline, `cpu_time` to `RLIMIT_CPU`, and `fsize`/`nofile`/`core` rlimits
+  apply. There is no total disk quota; `cpu_quota` is systemd-only and prints a
+  note. With `net = "host"`, host localhost services are reachable (same A5 as
+  Linux); use `net = "none"` for untrusted programs.
