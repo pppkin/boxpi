@@ -87,8 +87,45 @@ boxpi enter pi
 - **macOS 上的 cf CLI**：OAuth 解密密钥默认放在 macOS Keychain，而 boxpi 硬拒绝 Keychain（`securityd` 永不可授权）。在环境内登录一次，走明文文件回退：`cf auth login --no-use-keyring --no-browser`（设备流会打印一个在宿主浏览器打开的链接）。之后凭据保存在该环境私有 HOME 的 `~/Library/Preferences/cloudflare`（权限 0600）。
 - **wrangler**：macOS 上宿主状态在 `~/Library/Preferences/.wrangler`；给它 `rw` 共享登录与 token 刷新。
 - **mcpgw / iosbuild**：客户端回环工具，配置目录给 `ro`（`~/.config/mcpgw`、`~/.config/iosbuild`）；`agent` 档默认 `net = "host"`。
-- **专用 git push 密钥**：绝不要授权 `~/.ssh`。把 per-repo deploy key 放在独立目录（如 `~/.config/boxpi-agent/ssh`，权限 700），给该目录 `ro`，并在环境里用 `[env] GIT_SSH_COMMAND = 'ssh -i "$HOME/.config/boxpi-agent/ssh/deploy_key" -o IdentitiesOnly=yes -F /dev/null -o StrictHostKeyChecking=accept-new'` 让 git 使用它。
+- **专用 git push 密钥**：见下面[专用 git push 密钥](#专用-git-push-密钥)；绝不要授权 `~/.ssh`。
 - **其他密钥/凭据**：`narrow` 只能解封一个具体的非身份文件（如 pi 的 `auth.json`），不能是目录，也永不能是 `~/.ssh`、Keychain 或浏览器存储。
+
+### 专用 git push 密钥
+
+绝不要授权 `~/.ssh`、`~/.gitconfig` 或 `SSH_AUTH_SOCK`。把 per-repo deploy key 放在独立目录，以只读方式挂进环境：
+
+```bash
+install -d -m 700 ~/.config/boxpi-agent/ssh
+ssh-keygen -t ed25519 -N '' -C 'boxpi deploy key' \
+  -f ~/.config/boxpi-agent/ssh/deploy_key
+chmod 600 ~/.config/boxpi-agent/ssh/deploy_key
+cat ~/.config/boxpi-agent/ssh/deploy_key.pub
+```
+
+把公钥贴到目标仓库 **Settings → Deploy keys** 并勾选 **Allow write access**（仓库级 deploy key，不是账号 key）。在环境里给该目录 `ro`，并用 `env` 让 git 自动使用它：
+
+```toml
+ro = ["~/.config/boxpi-agent/ssh"]
+env = { GIT_SSH_COMMAND = 'ssh -i "$HOME/.config/boxpi-agent/ssh/deploy_key" -o IdentitiesOnly=yes -F /dev/null -o StrictHostKeyChecking=accept-new' }
+```
+
+`$HOME` 在沙盒内展开为环境的私有 HOME，只读授权在该处显示为同名 symlink。`-F /dev/null` 忽略宿主 ssh 配置，`IdentitiesOnly=yes` 只提供这把密钥，`accept-new` 把宿主 host key 记进环境私有 `known_hosts`。环境内所有 `git` 都会自动使用该密钥；remote 必须是 SSH 地址（`git@github.com:OWNER/REPO.git`）。进入环境后可用 `git ls-remote git@github.com:OWNER/REPO.git` 验证。
+
+临时换用同一只读目录下的另一把密钥：
+
+```bash
+boxpi enter <env> -- \
+  env GIT_SSH_COMMAND='ssh -i "$HOME/.config/boxpi-agent/ssh/other_key" -o IdentitiesOnly=yes -F /dev/null -o StrictHostKeyChecking=accept-new' \
+  git ls-remote git@github.com:OWNER/REPO.git
+```
+
+环境里的 `GIT_SSH_COMMAND` 优先于 `core.sshCommand`；若要用 `git -c` 指定，先为这条命令移除环境变量：
+
+```bash
+boxpi enter <env> -- \
+  env -u GIT_SSH_COMMAND git -c core.sshCommand='ssh -i "$HOME/.config/boxpi-agent/ssh/other_key" -o IdentitiesOnly=yes -F /dev/null -o StrictHostKeyChecking=accept-new' \
+  ls-remote git@github.com:OWNER/REPO.git
+```
 
 ### 游戏环境
 

@@ -116,13 +116,57 @@ policy.
 - **mcpgw / iosbuild** are client-side loopback tools: grant their config
   directories `ro` (`~/.config/mcpgw`, `~/.config/iosbuild`) and `net = "host"`
   is already the default for `agent`.
-- **Dedicated git push key**: never grant `~/.ssh`. Put a per-repo deploy key
-  in a separate directory (for example `~/.config/boxpi-agent/ssh`, mode 700),
-  grant that directory `ro`, and route git through it in the environment:
-  `[env] GIT_SSH_COMMAND = 'ssh -i "$HOME/.config/boxpi-agent/ssh/deploy_key" -o IdentitiesOnly=yes -F /dev/null -o StrictHostKeyChecking=accept-new'`.
+- **Dedicated git push key**: see [Dedicated git push key](#dedicated-git-push-key) below; never grant `~/.ssh`.
 - **Alternative keychains / credentials**: `narrow` can unmask a concrete,
   non-identity file (for example pi's `auth.json`), never a directory, never
   `~/.ssh`, keychains or browser stores.
+
+### Dedicated git push key
+
+Never grant `~/.ssh`, `~/.gitconfig` or `SSH_AUTH_SOCK`. Use a per-repo deploy
+key in its own directory, mounted read-only into the environment:
+
+```bash
+install -d -m 700 ~/.config/boxpi-agent/ssh
+ssh-keygen -t ed25519 -N '' -C 'boxpi deploy key' \
+  -f ~/.config/boxpi-agent/ssh/deploy_key
+chmod 600 ~/.config/boxpi-agent/ssh/deploy_key
+cat ~/.config/boxpi-agent/ssh/deploy_key.pub
+```
+
+Add the public key to the target repository's **Settings → Deploy keys** and
+check **Allow write access** (a repo-scoped deploy key, not an account key).
+Grant the directory `ro` and route git through the key in the environment:
+
+```toml
+ro = ["~/.config/boxpi-agent/ssh"]
+env = { GIT_SSH_COMMAND = 'ssh -i "$HOME/.config/boxpi-agent/ssh/deploy_key" -o IdentitiesOnly=yes -F /dev/null -o StrictHostKeyChecking=accept-new' }
+```
+
+`$HOME` expands inside the sandbox to the environment's private HOME, where
+the read-only grant appears as a symlink. `-F /dev/null` ignores host SSH
+config, `IdentitiesOnly=yes` offers only this key, and `accept-new` records the
+host key in the environment's private `known_hosts`. Every `git` in the
+environment uses the key automatically; the remote must be an SSH URL
+(`git@github.com:OWNER/REPO.git`). Verify after entering with
+`git ls-remote git@github.com:OWNER/REPO.git`.
+
+Override per command with another key from the same read-only directory:
+
+```bash
+boxpi enter <env> -- \
+  env GIT_SSH_COMMAND='ssh -i "$HOME/.config/boxpi-agent/ssh/other_key" -o IdentitiesOnly=yes -F /dev/null -o StrictHostKeyChecking=accept-new' \
+  git ls-remote git@github.com:OWNER/REPO.git
+```
+
+The environment's `GIT_SSH_COMMAND` takes precedence over `core.sshCommand`;
+to use `git -c` instead, unset it for that command:
+
+```bash
+boxpi enter <env> -- \
+  env -u GIT_SSH_COMMAND git -c core.sshCommand='ssh -i "$HOME/.config/boxpi-agent/ssh/other_key" -o IdentitiesOnly=yes -F /dev/null -o StrictHostKeyChecking=accept-new' \
+  ls-remote git@github.com:OWNER/REPO.git
+```
 
 ### Game environment
 
