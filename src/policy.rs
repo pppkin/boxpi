@@ -2,8 +2,9 @@
 //! mask tables, and the rules that turn an intent into a concrete Spec.
 //!
 //! Fail-closed rules encoded here:
-//!   * unknown keys in a profile / app file are a hard error (`deny_unknown_fields`)
+//!   * unknown keys in a profile / app / env file are a hard error (`deny_unknown_fields`)
 //!   * an app file may only *add* rw paths and masks, never remove a default mask
+//!   * an environment file uses the same additive schema, but owns one persist key
 //!   * a path may not be both masked and granted rw
 
 use serde::{Deserialize, Serialize};
@@ -265,6 +266,80 @@ pub struct AppOverride {
     /// Human-readable note (printed at launch; not part of the policy)
     #[serde(default)]
     pub note: String,
+}
+
+/// Named environment (`envs/<name>.toml`). This is deliberately the same
+/// additive grant schema as an [`AppOverride`], except `profile` is required
+/// and selects the security posture. The environment name is the persist key
+/// (`<profile>:<name>`), so every command entered through it shares one HOME.
+///
+/// It cannot unmask: validation goes through the exact same `resolve()` path as
+/// an app patch (hard-secret `narrow`, mach blacklist, protected grants).
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EnvFile {
+    /// Security posture to layer the grants on (required).
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rw: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<Device>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passthrough: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ro: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub narrow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mach: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mach_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl EnvFile {
+    /// Convert to the additive patch `resolve()` consumes.
+    pub fn grants(&self) -> AppOverride {
+        AppOverride {
+            profile: self.profile.clone(),
+            rw: self.rw.clone(),
+            devices: self.devices.clone(),
+            mask_read: self.mask_read.clone(),
+            passthrough: self.passthrough.clone(),
+            ro: self.ro.clone(),
+            narrow: self.narrow.clone(),
+            mach: self.mach.clone(),
+            mach_prefixes: self.mach_prefixes.clone(),
+            reason: self.reason.clone(),
+            env: self.env.clone(),
+            note: self.note.clone(),
+        }
+    }
+
+    /// Seed an environment from an existing `apps/<name>.toml` (migration path).
+    pub fn from_app(profile: &str, app: &AppOverride) -> Self {
+        Self {
+            profile: profile.to_string(),
+            rw: app.rw.clone(),
+            devices: app.devices.clone(),
+            mask_read: app.mask_read.clone(),
+            passthrough: app.passthrough.clone(),
+            ro: app.ro.clone(),
+            narrow: app.narrow.clone(),
+            mach: app.mach.clone(),
+            mach_prefixes: app.mach_prefixes.clone(),
+            reason: app.reason.clone(),
+            note: app.note.clone(),
+            env: app.env.clone(),
+        }
+    }
 }
 
 pub const BUILTIN_PROFILES: &[(&str, &str)] = &[
@@ -585,6 +660,10 @@ pub struct Overrides {
     pub cpu_time: Option<u64>,
     pub no_limits: bool,
     pub cwd_rw: bool,
+    /// Named environments are workspace-stable: `enter` does not auto-grant the
+    /// shell's current directory (a `~` launch or random cd must not widen the
+    /// box). `--cwd-rw` / `--rw PATH` opt in explicitly.
+    pub no_cwd_rw: bool,
 }
 
 /// Fully resolved intent. Everything here is absolute; nothing is guessed later.
@@ -963,6 +1042,98 @@ pub fn load_profile(name: &str) -> Result<Profile, String> {
     toml::from_str(builtin).map_err(|e| format!("built-in profile {name}: {e}"))
 }
 
+pub fn env_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Persist key for a named environment: profile + env name. For `agent` + `pi`
+/// this is exactly the legacy `agent:pi` key, so existing state is reused.
+pub fn env_key(profile: &str, name: &str) -> String {
+    format!("{profile}:{name}")
+}
+
+pub fn env_path(name: &str) -> PathBuf {
+    config_dir().join("envs").join(format!("{name}.toml"))
+}
+
+/// Parse an env file body (kept separate from IO so `cargo test` can assert the
+/// schema without touching `~/.config`).
+pub fn parse_env(name: &str, text: &str) -> Result<EnvFile, String> {
+    let env: EnvFile = toml::from_str(text).map_err(|e| format!("envs/{name}.toml: {e}"))?;
+    if env.profile.trim().is_empty() {
+        return Err(format!(
+            "envs/{name}.toml: `profile` must name the security posture for this environment"
+        ));
+    }
+    Ok(env)
+}
+
+/// Look up `envs/<name>.toml`. Invalid names are an error; a missing file is
+/// `Ok(None)` so callers can fall back (e.g. `probe <profile>`).
+pub fn load_env(name: &str) -> Result<Option<EnvFile>, String> {
+    if !env_name_ok(name) {
+        return Err(format!(
+            "invalid environment name `{name}` (allowed: ASCII letters/digits, `-`, `_`, `.`, max 64 chars)"
+        ));
+    }
+    let p = env_path(name);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    parse_env(name, &text).map(Some)
+}
+
+/// Write `envs/<name>.toml` atomically (mode 0600) with a header explaining the
+/// additive-only semantics. Writing data files only; never launches anything.
+pub fn write_env(name: &str, env: &EnvFile) -> Result<PathBuf, String> {
+    if !env_name_ok(name) {
+        return Err(format!(
+            "invalid environment name `{name}` (allowed: ASCII letters/digits, `-`, `_`, `.`, max 64 chars)"
+        ));
+    }
+    let path = env_path(name);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let body = toml::to_string(env).map_err(|e| format!("envs/{name}.toml: {e}"))?;
+    let text = format!(
+        "# boxpi environment `{name}` (written by `boxpi create`).\n\
+         # Additive grants on profile `{}` only; hard secrets / keychain / TCC can never be unmasked.\n\
+         # Every command in `boxpi enter {name}` shares persist key `{}` (one instance at a time).\n\
+         # `enter` never auto-grants the current directory: list workspace dirs here, e.g. rw = [\"~/projects\"].\n\
+         # Review edits with `boxpi probe {name}`.\n\
+         {}",
+        env.profile,
+        env_key(&env.profile, name),
+        body
+    );
+    let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })?;
+    Ok(path)
+}
+
 /// Look up `apps/<name>.toml`, then `apps/<sanitized name>.toml`.
 pub fn load_app(name: &str) -> Result<Option<AppOverride>, String> {
     let dir = config_dir().join("apps");
@@ -1086,7 +1257,8 @@ pub fn resolve(
             rw.insert(x);
         }
     }
-    let auto_cwd = ov.cwd_rw || matches!(profile_name, "agent" | "agent-gui");
+    let auto_cwd = ov.cwd_rw
+        || (matches!(profile_name, "agent" | "agent-gui") && !ov.no_cwd_rw);
     if auto_cwd {
         if risky_rw(&cwd, &host_home) {
             eprintln!(
@@ -1603,6 +1775,43 @@ mod tests {
     }
 
     #[test]
+    fn env_enter_disables_auto_cwd() {
+        let d = scratch("env-cwd");
+        let p = base_profile();
+        let cmd = vec!["/bin/true".into()];
+        let cwd = std::env::current_dir().unwrap();
+        let env = EnvFile { profile: "agent".into(), ..Default::default() };
+        let ov = Overrides { no_cwd_rw: true, ..Default::default() };
+        let spec = resolve(
+            "agent",
+            &p,
+            Some(&env.grants()),
+            "agent:hello",
+            cmd.clone(),
+            cwd.clone(),
+            &ov,
+        )
+        .unwrap();
+        assert!(spec.rw.is_empty(), "env enter must not auto-grant cwd: {:?}", spec.rw);
+        assert!(spec.auto_rw.is_empty());
+
+        // Explicit --rw is still an additive grant.
+        let ov = Overrides {
+            no_cwd_rw: true,
+            rw: vec![d.display().to_string()],
+            ..Default::default()
+        };
+        let spec = resolve("agent", &p, Some(&env.grants()), "agent:hello", cmd.clone(), cwd.clone(), &ov).unwrap();
+        assert!(spec.rw.contains(&d));
+        assert!(spec.auto_rw.is_empty());
+
+        // --cwd-rw opts in explicitly.
+        let ov = Overrides { cwd_rw: true, ..Default::default() };
+        let spec = resolve("agent", &p, Some(&env.grants()), "agent:hello", cmd, cwd.clone(), &ov).unwrap();
+        assert!(spec.auto_rw == vec![cwd.clone()]);
+    }
+
+    #[test]
     fn narrow_rebinds_even_when_also_explicitly_masked() {
         let d = scratch("narrow-parent");
         let pi = d.join("pi");
@@ -1747,5 +1956,62 @@ mod tests {
     fn unknown_key_fails_closed() {
         let bad = "home = \"ro\"\ndisplay = \"none\"\ndbus = \"none\"\naudio = \"none\"\ninput = \"none\"\nnet = \"host\"\nseccomp = \"std\"\nallow_ssh = true\n";
         assert!(toml::from_str::<Profile>(bad).is_err());
+    }
+
+    #[test]
+    fn env_names_and_keys() {
+        for ok in ["pi", "agent.work-1", "hello_world", "A"] {
+            assert!(env_name_ok(ok), "{ok} should be a valid env name");
+        }
+        let long = "a".repeat(65);
+        for bad in ["", ".", "..", "a/b", "../x", "x:y", "with space", long.as_str()] {
+            assert!(!env_name_ok(bad), "{bad:?} should be rejected");
+        }
+        // `agent` + `pi` keeps the legacy persist key (existing state is reused).
+        assert_eq!(env_key("agent", "pi"), "agent:pi");
+    }
+
+    #[test]
+    fn env_file_schema_is_additive_and_strict() {
+        let text = r#"
+profile = "agent"
+ro = ["~/.config/boxpi-agent/ssh"]
+narrow = ["~/.pi/agent/auth.json"]
+reason = "pi credentials are self-access"
+note = "agent workspace"
+
+[env]
+GIT_SSH_COMMAND = "ssh -i $HOME/key"
+"#;
+        let env = parse_env("pi", text).unwrap();
+        assert_eq!(env.profile, "agent");
+        let g = env.grants();
+        assert_eq!(g.profile, "agent");
+        assert_eq!(g.ro, vec!["~/.config/boxpi-agent/ssh"]);
+        assert_eq!(g.narrow, vec!["~/.pi/agent/auth.json"]);
+        assert_eq!(g.reason, "pi credentials are self-access");
+        assert_eq!(g.env.get("GIT_SSH_COMMAND").map(|s| s.as_str()), Some("ssh -i $HOME/key"));
+
+        // Missing / empty profile, unknown keys and malformed TOML fail closed.
+        assert!(parse_env("x", "rw = [\"~/x\"]").is_err());
+        assert!(parse_env("x", "profile = \"   \"").is_err());
+        assert!(parse_env("x", "profile = \"agent\"\nbogus = 1").is_err());
+        assert!(parse_env("x", "profile = [").is_err());
+
+        // Serialization skips empty fields and keeps `[env]` as a trailing table.
+        let env = EnvFile {
+            profile: "agent".into(),
+            rw: vec!["~/x".into()],
+            env: [("K".to_string(), "V".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        let out = toml::to_string(&env).unwrap();
+        assert!(out.contains("profile = \"agent\""));
+        assert!(out.contains("rw = [\"~/x\"]"));
+        assert!(out.contains("[env]"));
+        assert!(!out.contains("passthrough"));
+        assert!(!out.contains("narrow"));
+        let round: EnvFile = toml::from_str(&out).unwrap();
+        assert_eq!(round.env.get("K").map(|s| s.as_str()), Some("V"));
     }
 }

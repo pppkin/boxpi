@@ -182,6 +182,14 @@ overlay 的副作用是**盒内状态对宿主不可见**。对"盒内外同时�
 | `rw = ["~/Projects"]` | 普通可写授权 | profile / app / `--rw` | 数据目录 / pi 运行时状态 |
 | `narrow = ["~/.pi/agent/auth.json"]` | 从 `mask_read` 里移除一项，**仅 app 作用域** | 仅 app 文件 | 盒内 pi 需要自己的凭据 |
 
+**命名环境（`boxpi create` / `boxpi enter`）**是同一套追加式授权的工作区级形态：
+`envs/<name>.toml` 由必填的 `profile` 加 app 补丁授权字段组成，走完全相同的
+`resolve()` 校验（未知键 fail closed；硬机密 `narrow`、mach 黑名单、受保护路径授权照旧
+生效），persist key 为 `<profile>:<name>`，所以进入后所有命令共享一个 HOME（`agent` +
+`pi` 正好等于旧的 `agent:pi` key）。`enter` 绝不自动把当前目录加入 `rw` —— 环境不绑定单个
+项目路径，工作目录要写成显式 `rw`（`--cwd-rw` 是一次性显式开关）；进入环境后也不再叠加
+`apps/*.toml` 补丁。单写者租约照旧；多开 shell 交给 boxpi 外的 tmux。
+
 `narrow` 的六条约束（缺一条就 fail closed）：
 
 1. **具名到文件**：必须已存在且是普通文件（symlink 解析到目标后判断）；目录直接拒。
@@ -640,7 +648,8 @@ xdg-dbus-proxy`）；`Xwayland`、`wayland-info`、`libseccomp.so.2` 均在位
 | passthrough / narrow(+硬黑名单) / env | 已实现 | 顺序与约束见 §6.6 |
 | 退出时 upper 增量提示 | 已实现 | 把静默分裂变可见 |
 | `boxpi learn`（从一次运行推导 apps/*.toml 建议） | 已实现 | macOS：统一日志里的 Seatbelt 拒绝按 payload 进程组过滤后分类（写→`rw`，非硬掩蔽读→`narrow`，硬机密/掩蔽写入/后端缺口/profile 级能力分开列出）+ 私有 HOME 前后快照报告被盒内私建同名路径遮蔽的宿主路径；Linux：只报告 overlay upper 写入（无拒绝日志）。只打印建议——永不改 profile/app 文件，也永不为观察而放宽沙盒 |
-| probe / doctor / du / forget / 审计日志 | 已实现 | |
+| probe / doctor / du / forget / 审计日志 | 已实现 | `probe <env>` 编译命名环境的合并策略（同样的检查）；`du`/`forget` 仍按 persist key 操作 |
+| 命名环境（`create` / `enter` / `envs/*.toml`） | 已实现 | 每个环境一个追加式授权文件、`profile` 必填；所有进入命令共享 key `<profile>:<name>`；`enter` 不自动放行 cwd，也不叠加 `apps/*.toml`；`create --from-app` 迁移旧补丁；单写者租约，多开靠 tmux |
 | `audio` 仅输出模式 | **未实现** | A4 |
 | seatbelt 后端 | 已实现 | macOS：SBPL deny-default profile、私有 dir-persist/ephemeral HOME（含宿主授权 symlink 与只读工具链视图）、mask/exec/rw/passthrough/ro/narrow/共享缓存映射、macOS 机密与执行面掩蔽、容器 socket 文件+Unix 网络双层拒绝、env -i 白名单、GPU（IOKit + MTLCompilerService）与 display（WindowServer + GUI/LaunchServices 启动，pasteboard/securityd/TCC 仍拒绝）映射、browser 档关闭 Firefox 内层沙盒、AppKit GUI/截图探针、rlimit + 采样 watchdog；Linux 专属能力打印 note |
 | `rw`/`narrow` 加固 | 已实现 | `rw`/`passthrough`/`ro` 拒绝 `/`、`$HOME`、祖先与共享临时/系统根；`narrow` 必须是已存在、确实被掩蔽的普通文件，按路径分量与 symlink 目标拒绝机密目录树，且只有 rebind 掩蔽父目录内的文件时才在 macOS 追加写规则 |

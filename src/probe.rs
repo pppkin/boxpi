@@ -22,7 +22,7 @@ const RO_PROBE_BODY: &str = "boxpi-ro-probe-original\n";
 const CACHE_PROBE_BODY: &str = "boxpi-cache-probe\n";
 
 pub fn run(args: &[OsString]) -> Result<i32, String> {
-    let mut profile_name = "agent".to_string();
+    let mut target = "agent".to_string();
     let mut key = None;
     let mut i = 0;
     while i < args.len() {
@@ -38,13 +38,32 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
                 );
             }
             _ if s.starts_with("--") => return Err(format!("unknown option `{s}`")),
-            _ => profile_name = s,
+            _ => target = s,
         }
         i += 1;
     }
-    let key = key.unwrap_or_else(|| format!("{profile_name}:probe"));
-
+    // `boxpi probe <env>` when envs/<target>.toml exists, else a profile.
+    let env = if policy::env_name_ok(&target) {
+        policy::load_env(&target)?
+    } else {
+        None
+    };
+    let (profile_name, patch, env_name) = if let Some(env) = env {
+        let profile_name = env.profile.clone();
+        (profile_name, Some(env.grants()), Some(target.clone()))
+    } else {
+        (target.clone(), None, None)
+    };
     let profile = policy::load_profile(&profile_name)?;
+    let key = key.unwrap_or_else(|| match &env_name {
+        Some(e) => format!("{profile_name}:{e}:probe"),
+        None => format!("{profile_name}:probe"),
+    });
+    // Stable stem for the GPU/GUI helper keys (legacy: `agent:gpu` / `agent:gui`).
+    let key_stem = match &env_name {
+        Some(e) => format!("{profile_name}:{e}"),
+        None => profile_name.clone(),
+    };
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut command: Vec<OsString> = vec![exe.into_os_string(), "_probe_batch".into()];
     if profile.net == Net::Off {
@@ -83,9 +102,17 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     }
     #[cfg(target_os = "linux")]
     let base_command = command.clone();
-    let ov = Overrides::default();
+    let ov = Overrides { no_cwd_rw: env_name.is_some(), ..Default::default() };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let mut spec = policy::resolve(&profile_name, &profile, None, &key, command, cwd.clone(), &ov)?;
+    let mut spec = policy::resolve(
+        &profile_name,
+        &profile,
+        patch.as_ref(),
+        &key,
+        command,
+        cwd.clone(),
+        &ov,
+    )?;
     #[cfg(target_os = "macos")]
     {
         // Tell the in-box checker what rlimits the host is about to apply so
@@ -115,12 +142,12 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     // files are created exactly once (in the scoped process).
     #[cfg(target_os = "linux")]
     let linux_ctx = {
-        let mut ov = Overrides::default();
+        let mut ov = Overrides { no_cwd_rw: env_name.is_some(), ..Default::default() };
         let ctx = LinuxProbeCtx::setup(&spec, &mut ov);
         spec = policy::resolve(
             &profile_name,
             &profile,
-            None,
+            patch.as_ref(),
             &key,
             base_command,
             cwd.clone(),
@@ -156,8 +183,12 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
         .home_label
         .as_deref()
         .unwrap_or_else(|| spec.home.label());
+    let env_prefix = env_name
+        .as_deref()
+        .map(|e| format!("env={e} "))
+        .unwrap_or_default();
     println!(
-        "boxpi probe: profile={} key={} home={} cache={}",
+        "boxpi probe: {env_prefix}profile={} key={} home={} cache={}",
         spec.profile,
         spec.key,
         home_label,
@@ -195,7 +226,7 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
     // It is deliberately not forked from the in-box batch: under some postures
     // (browser: seccomp=off + nested userns) forking inside the box makes bwrap
     // exit 255, and that path adds nothing to the self-test anyway.
-    match gpu_smoke_once(&profile_name, &profile, &profile_name, &dirs) {
+    match gpu_smoke_once(&profile_name, &profile, patch.as_ref(), &key_stem, &dirs) {
         Ok(()) => {}
         Err(e) => {
             println!("FAIL  gpu offscreen smoke                 {e}");
@@ -203,7 +234,7 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
         }
     }
     #[cfg(target_os = "macos")]
-    match macos_gui_once(&profile_name, &profile, &profile_name) {
+    match macos_gui_once(&profile_name, &profile, patch.as_ref(), &key_stem) {
         Ok(()) => {}
         Err(e) => {
             println!("FAIL  macOS GUI/screenshot smoke          {e}");
@@ -222,6 +253,7 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
 fn gpu_smoke_once(
     profile_name: &str,
     profile: &policy::Profile,
+    patch: Option<&policy::AppOverride>,
     name: &str,
     _dirs: &crate::state::KeyDirs,
 ) -> Result<(), String> {
@@ -233,12 +265,12 @@ fn gpu_smoke_once(
         }
     };
     let key = format!("{name}:gpu");
-    let ov = Overrides::default();
+    let ov = Overrides { no_cwd_rw: patch.is_some(), ..Default::default() };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let cmd: Vec<OsString> = vec![helper.into_os_string()];
     // Already inside the scope (probe::run did the re-exec), so neither re-enter it
     // nor print the limits a second time.
-    let spec = policy::resolve(profile_name, profile, None, &key, cmd, cwd, &ov)?;
+    let spec = policy::resolve(profile_name, profile, patch, &key, cmd, cwd, &ov)?;
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
     let _lock = state::lock(&spec.key)?;
     let (compiled, _guard) = crate::compile_with_runtime(&spec, &dirs)?;
@@ -598,6 +630,7 @@ pub fn gui_smoke_path() -> Option<PathBuf> {
 fn macos_gui_once(
     profile_name: &str,
     profile: &policy::Profile,
+    patch: Option<&policy::AppOverride>,
     name: &str,
 ) -> Result<(), String> {
     let helper = match gui_smoke_path() {
@@ -608,12 +641,12 @@ fn macos_gui_once(
         }
     };
     let key = format!("{name}:gui");
-    let ov = Overrides::default();
+    let ov = Overrides { no_cwd_rw: patch.is_some(), ..Default::default() };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let dirs_probe = state::ensure_key_dirs(&key).map_err(|e| e.to_string())?;
     let out_path = dirs_probe.root.join("tmp").join("probe-gui.png");
     let cmd: Vec<OsString> = vec![helper.into_os_string(), out_path.clone().into_os_string()];
-    let spec = policy::resolve(profile_name, profile, None, &key, cmd, cwd, &ov)?;
+    let spec = policy::resolve(profile_name, profile, patch, &key, cmd, cwd, &ov)?;
     let dirs = state::ensure_key_dirs(&spec.key).map_err(|e| e.to_string())?;
     let _lock = state::lock(&spec.key)?;
     let (compiled, _guard) = crate::compile_with_runtime(&spec, &dirs)?;

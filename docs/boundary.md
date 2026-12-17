@@ -246,6 +246,18 @@ not a security requirement, and must be handled explicitly:
 | `rw = ["~/Projects"]` | ordinary writable grant | profile / app / `--rw` | data directories / pi runtime state |
 | `narrow = ["~/.pi/agent/auth.json"]` | remove one entry from `mask_read`, **app scope only** | app files only | pi in the box needs its own credentials |
 
+**Named environments (`boxpi create` / `boxpi enter`)** are the workspace-level
+form of the same additive grants: `envs/<name>.toml` has a required `profile`
+plus the app-patch grant fields, is validated by the same `resolve()` path
+(unknown keys fail closed; hard-secret `narrow`, the mach blacklist and
+protected grants still apply), and uses persist key `<profile>:<name>` so every
+command entered in it shares one HOME (for `agent` + `pi` this equals the legacy
+`agent:pi` key). `enter` never auto-grants the current directory — an
+environment is not tied to one project path, so workspace dirs are explicit
+`rw` entries (`--cwd-rw` is the explicit one-off opt-in) — and `apps/*.toml`
+patches do not layer on top of an entered environment. The single-writer lease
+still applies; multiple shells are left to tmux outside boxpi.
+
 Explicit writable/read-only grants are guarded: `rw`, `passthrough` and `ro`
 refuse `/`, `$HOME`, any ancestor of `$HOME`, and shared system/temp roots such
 as `/tmp`, `/var/tmp`, `/var/folders`, `/dev`, `/proc`, `/run`, `/sys`,
@@ -773,7 +785,8 @@ separate Apple M1 machine).
 | passthrough / narrow (+ hard blacklist) / env | done | order and constraints in §6.6 |
 | upper growth hint at exit | done | makes silent divergence visible |
 | `boxpi learn` (suggest apps/*.toml from a run) | done | macOS: Seatbelt denials via unified log filtered to the payload process group (write→`rw`, non-hard masked read→`narrow`, hard secrets/mask writes/backend gaps/profile-level separated) + private-HOME before/after snapshot for host paths shadowed in-box; Linux: overlay-upper writes only (no deny log). Prints suggestions only — never edits profiles/app files and never relaxes the sandbox to observe |
-| probe / doctor / du / forget / audit log | done | |
+| probe / doctor / du / forget / audit log | done | `probe <env>` compiles the named environment's merged policy (same checks); `du`/`forget` still act on persist keys |
+| named environments (`create` / `enter` / `envs/*.toml`) | done | one additive grant file per environment with required `profile`; key `<profile>:<name>` shared by all entered commands; `enter` does not auto-grant cwd and does not layer `apps/*.toml`; `create --from-app` migrates a patch; single-writer lease, multi-shell via tmux |
 | `audio` output-only mode | **not implemented** | A4 |
 | seatbelt backend | done | macOS: SBPL deny-default profile, private dir-persist/ephemeral HOME with host grants + read-only toolchain view, mask/exec/rw/passthrough/ro/narrow/shared-cache mapping, macOS secret/exec masks, container-socket file+Unix-network denies, env allowlist via env -i, GPU (IOKit + MTLCompilerService) and display (WindowServer + GUI/LaunchServices bootstrap) mapping with pasteboard/securityd/TCC denied, browser profile with Firefox inner sandbox disabled, AppKit GUI/screenshot probe, rlimits + sampled watchdog; Linux-only axes print notes |
 | `rw`/`narrow` hardening | done | `rw`/`passthrough`/`ro` reject `/`, `$HOME`, ancestors and shared temp/system roots; `narrow` requires an existing regular, actually-masked file, rejects hard-secret trees by component/symlink target, and never adds a macOS write rule unless it rebinds a masked parent |

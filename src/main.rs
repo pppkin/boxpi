@@ -35,6 +35,8 @@ fn dispatch(args: &[OsString]) -> Result<i32, String> {
         .unwrap_or_default();
     match cmd.as_str() {
         "run" => cmd_run(&args[1..]),
+        "create" => cmd_create(&args[1..]),
+        "enter" => cmd_enter(&args[1..]),
         "learn" => cmd_learn(&args[1..]),
         "probe" => probe::run(&args[1..]),
         "doctor" => doctor::run(),
@@ -56,8 +58,12 @@ boxpi — policy compiler + launcher for bubblewrap (Linux) / seatbelt (macOS) s
 
 usage:
   boxpi run <profile> [options] -- <command...>  run inside the sandbox
+  boxpi create <profile> --name <env> [--from-app NAME] [--rw PATH] [--ro PATH] [--force]
+                                                 write envs/<env>.toml (named environment)
+  boxpi enter <env> [--rw PATH] [--ro PATH] [--cwd-rw] [--dry-run] [--quiet] [--no-log] [-- <command...>]
+                                                 enter a named environment (default: $SHELL -l)
   boxpi learn <profile> [options] -- <command...> run once, suggest apps/<app>.toml grants
-  boxpi probe [<profile>] [--name K]             boundary self-test (red/green table)
+  boxpi probe [<profile>|<env>] [--name K]       boundary self-test (red/green table)
   boxpi doctor                                   dependency / capability probe
   boxpi du                                       size of every persist key
   boxpi forget <key>                             delete a key's upper/home
@@ -87,6 +93,9 @@ run / learn options:
 profiles: game / agent-gui / browser / productivity / agent / untrusted
 built-in defaults + ~/.config/boxpi/profiles/<name>.toml (replaces the whole profile)
 per-app patch: ~/.config/boxpi/apps/<key>.toml (additive only, cannot unmask)
+named environment: ~/.config/boxpi/envs/<name>.toml (profile + additive grants;
+  one persist key <profile>:<name> shared by every command entered in it;
+  probe <name> tests the same policy; multi-shell is left to tmux outside boxpi)
 boundary definition: docs/boundary.md"
     );
 }
@@ -106,6 +115,9 @@ struct RunArgs {
     profile: String,
     key: Option<String>,
     app: Option<String>,
+    /// Set by `boxpi enter <env>`: the env file replaces the per-program app
+    /// patch for this run and provides the persist key `<profile>:<env>`.
+    env: Option<(String, policy::EnvFile)>,
     ov: Overrides,
     dry_run: bool,
     log: bool,
@@ -291,7 +303,7 @@ fn parse_run(args: &[OsString], verb: &str) -> Result<RunArgs, String> {
     }
     let profile =
         profile.ok_or_else(|| format!("missing profile: boxpi {verb} <profile> -- <command...>"))?;
-    Ok(RunArgs { profile, key, app, ov, dry_run, log, quiet, command })
+    Ok(RunArgs { profile, key, app, env: None, ov, dry_run, log, quiet, command })
 }
 
 fn program_name(command: &[OsString]) -> String {
@@ -310,13 +322,14 @@ fn default_key(profile: &str, command: &[OsString]) -> String {
     format!("{profile}:{}", state::sanitize(&program_name(command)))
 }
 
-fn print_summary(spec: &Spec, compiled: &backend::Compiled, degraded: Option<&str>) {
+fn print_summary(spec: &Spec, compiled: &backend::Compiled, degraded: Option<&str>, env: Option<&str>) {
     let home_label = compiled
         .home_label
         .as_deref()
         .unwrap_or_else(|| spec.home.label());
+    let env_prefix = env.map(|e| format!("env={e} ")).unwrap_or_default();
     eprintln!(
-        "boxpi: profile={} key={} home={} display={} dbus={:?} audio={:?} net={:?} seccomp={:?} cache={}",
+        "boxpi: {env_prefix}profile={} key={} home={} display={} dbus={:?} audio={:?} net={:?} seccomp={:?} cache={}",
         spec.profile,
         spec.key,
         home_label,
@@ -715,9 +728,265 @@ fn cmd_learn(args: &[OsString]) -> Result<i32, String> {
     run_command(args, true)
 }
 
+struct CreateArgs {
+    profile: String,
+    name: String,
+    from_app: Option<String>,
+    force: bool,
+    rw: Vec<String>,
+    ro: Vec<String>,
+}
+
+fn parse_create(args: &[OsString]) -> Result<CreateArgs, String> {
+    let mut profile = None;
+    let mut name = None;
+    let mut from_app = None;
+    let mut force = false;
+    let mut rw = Vec::new();
+    let mut ro = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].to_string_lossy().to_string();
+        match s.as_str() {
+            "--name" => {
+                i += 1;
+                name = Some(
+                    args.get(i)
+                        .ok_or("--name requires an argument")?
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            "--from-app" => {
+                i += 1;
+                from_app = Some(
+                    args.get(i)
+                        .ok_or("--from-app requires an argument")?
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            "--rw" => {
+                i += 1;
+                rw.push(
+                    args.get(i)
+                        .ok_or("--rw requires an argument")?
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            "--ro" => {
+                i += 1;
+                ro.push(
+                    args.get(i)
+                        .ok_or("--ro requires an argument")?
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            "--force" => force = true,
+            _ if s.starts_with("--") => {
+                return Err(format!("unknown option `{s}` for create"));
+            }
+            _ => {
+                if profile.is_none() {
+                    profile = Some(s);
+                } else {
+                    return Err(format!("unexpected argument `{s}` for create"));
+                }
+            }
+        }
+        i += 1;
+    }
+    let profile = profile.ok_or(
+        "usage: boxpi create <profile> --name <env> [--from-app NAME] [--rw PATH] [--ro PATH] [--force]",
+    )?;
+    let name = name.ok_or(
+        "usage: boxpi create <profile> --name <env> [--from-app NAME] [--rw PATH] [--ro PATH] [--force]",
+    )?;
+    Ok(CreateArgs { profile, name, from_app, force, rw, ro })
+}
+
+fn cmd_create(args: &[OsString]) -> Result<i32, String> {
+    let ca = parse_create(args)?;
+    if !policy::env_name_ok(&ca.name) {
+        return Err(format!(
+            "invalid environment name `{}` (allowed: ASCII letters/digits, `-`, `_`, `.`, max 64 chars)",
+            ca.name
+        ));
+    }
+    // Fail closed early: the profile must exist before we write a file naming it.
+    let _ = policy::load_profile(&ca.profile)?;
+    let path = policy::env_path(&ca.name);
+    if path.exists() && !ca.force {
+        return Err(format!(
+            "environment `{}` already exists at {} (pass --force to overwrite)",
+            ca.name,
+            path.display()
+        ));
+    }
+    let mut env = if let Some(app_name) = &ca.from_app {
+        let app = policy::load_app(app_name)?
+            .ok_or_else(|| format!("apps/{app_name}.toml not found"))?;
+        if !app.profile.is_empty() && app.profile != ca.profile {
+            return Err(format!(
+                "apps/{app_name}.toml was reviewed against profile `{}` but creating an environment for `{}`; \
+                 switching profiles means switching security posture -- edit the app file explicitly",
+                app.profile, ca.profile
+            ));
+        }
+        policy::EnvFile::from_app(&ca.profile, &app)
+    } else {
+        policy::EnvFile { profile: ca.profile.clone(), ..Default::default() }
+    };
+    for p in ca.rw {
+        if !env.rw.contains(&p) {
+            env.rw.push(p);
+        }
+    }
+    for p in ca.ro {
+        if !env.ro.contains(&p) {
+            env.ro.push(p);
+        }
+    }
+    let written = policy::write_env(&ca.name, &env)?;
+    println!("created {}", written.display());
+    println!(
+        "  profile={} key={} (persist key shared by all commands in this environment)",
+        ca.profile,
+        policy::env_key(&ca.profile, &ca.name)
+    );
+    println!("note: `boxpi enter` does not auto-grant the current directory (a `~` shell must not widen the box).");
+    println!("      add workspace dirs explicitly, e.g. rw = [\"~/projects\"], or pass `--rw PATH` above.");
+    println!("next:  edit {} if needed, then `boxpi probe {}` / `boxpi enter {}`", written.display(), ca.name, ca.name);
+    Ok(0)
+}
+
+struct EnterArgs {
+    name: String,
+    rw: Vec<String>,
+    ro: Vec<String>,
+    cwd_rw: bool,
+    dry_run: bool,
+    log: bool,
+    quiet: bool,
+    command: Vec<OsString>,
+}
+
+fn parse_enter(args: &[OsString]) -> Result<EnterArgs, String> {
+    let mut name = None;
+    let mut rw = Vec::new();
+    let mut ro = Vec::new();
+    let mut cwd_rw = false;
+    let mut dry_run = false;
+    let mut log = true;
+    let mut quiet = false;
+    let mut command = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].to_string_lossy().to_string();
+        if s == "--" {
+            command = args[i + 1..].to_vec();
+            if command.is_empty() {
+                return Err("missing command after `--`".into());
+            }
+            break;
+        }
+        match s.as_str() {
+            "--rw" => {
+                i += 1;
+                rw.push(
+                    args.get(i)
+                        .ok_or("--rw requires an argument")?
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            "--ro" => {
+                i += 1;
+                ro.push(
+                    args.get(i)
+                        .ok_or("--ro requires an argument")?
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            "--cwd-rw" => cwd_rw = true,
+            "--dry-run" => dry_run = true,
+            "--no-log" => log = false,
+            "--quiet" => quiet = true,
+            _ if s.starts_with("--") => {
+                return Err(format!(
+                    "unknown option `{s}` for enter: the environment file is the policy; the command line can only add --rw/--ro/--cwd-rw"
+                ));
+            }
+            _ => {
+                if name.is_none() {
+                    name = Some(s);
+                } else {
+                    return Err(format!(
+                        "unexpected argument `{s}`: options and the env name come before `--`"
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+    let name = name.ok_or(
+        "usage: boxpi enter <env> [--rw PATH] [--ro PATH] [--cwd-rw] [--dry-run] [--quiet] [--no-log] [-- <command...>]",
+    )?;
+    Ok(EnterArgs { name, rw, ro, cwd_rw, dry_run, log, quiet, command })
+}
+
+fn default_shell_command() -> Vec<OsString> {
+    let shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| OsString::from("/bin/sh"));
+    vec![shell, OsString::from("-l")]
+}
+
+fn cmd_enter(args: &[OsString]) -> Result<i32, String> {
+    let ea = parse_enter(args)?;
+    let env = policy::load_env(&ea.name)?.ok_or_else(|| {
+        format!(
+            "unknown environment `{}` (create one with: boxpi create <profile> --name {})",
+            ea.name, ea.name
+        )
+    })?;
+    // Validate the posture before compiling anything.
+    let _ = policy::load_profile(&env.profile)?;
+    let command = if ea.command.is_empty() {
+        default_shell_command()
+    } else {
+        ea.command
+    };
+    let ov = Overrides {
+        rw: ea.rw,
+        ro: ea.ro,
+        cwd_rw: ea.cwd_rw,
+        no_cwd_rw: !ea.cwd_rw,
+        ..Default::default()
+    };
+    let ra = RunArgs {
+        profile: env.profile.clone(),
+        key: Some(policy::env_key(&env.profile, &ea.name)),
+        app: None,
+        env: Some((ea.name, env)),
+        ov,
+        dry_run: ea.dry_run,
+        log: ea.log,
+        quiet: ea.quiet,
+        command,
+    };
+    run_parsed(ra, false)
+}
+
 fn run_command(args: &[OsString], learn_mode: bool) -> Result<i32, String> {
     let ra = parse_run(args, if learn_mode { "learn" } else { "run" })?;
+    run_parsed(ra, learn_mode)
+}
 
+fn run_parsed(ra: RunArgs, learn_mode: bool) -> Result<i32, String> {
     // Idempotent: calling boxpi again from inside the box (a shell alias, or an
     // agent invoking pi which invokes boxpi) must not stack a second sandbox --
     // just pass through, otherwise "box inside a box" fails for no visible reason.
@@ -734,21 +1003,33 @@ fn run_command(args: &[OsString], learn_mode: bool) -> Result<i32, String> {
         .key
         .clone()
         .unwrap_or_else(|| default_key(&ra.profile, &ra.command));
-    // The app patch is looked up by *program name* (apps/pi.toml), not by persist key
-    let app_name = ra.app.clone().unwrap_or_else(|| program_name(&ra.command));
-    let app = policy::load_app(&app_name)?;
-    if let Some(a) = &app {
-        if !a.note.trim().is_empty() && !ra.quiet {
-            eprintln!("boxpi: apps/{app_name}.toml -> {}", a.note.trim());
-        }
-        if !a.profile.is_empty() && a.profile != ra.profile {
-            return Err(format!(
-                "apps/{app_name}.toml was reviewed against profile `{}` but you are running `{}`; \
-                 switching profiles means switching security posture -- edit the app file explicitly",
-                a.profile, ra.profile
-            ));
-        }
-    }
+    let (app, app_name, env_name): (Option<policy::AppOverride>, String, Option<String>) =
+        if let Some((name, env)) = &ra.env {
+            // Named environment: env grants ARE the policy patch. Program-name
+            // `apps/*.toml` patches do not layer onto an entered environment; the
+            // env file is the reviewable capability set for every child command.
+            if !env.note.trim().is_empty() && !ra.quiet {
+                eprintln!("boxpi: envs/{name}.toml -> {}", env.note.trim());
+            }
+            (Some(env.grants()), name.clone(), Some(name.clone()))
+        } else {
+            // The app patch is looked up by *program name* (apps/pi.toml), not by persist key
+            let app_name = ra.app.clone().unwrap_or_else(|| program_name(&ra.command));
+            let app = policy::load_app(&app_name)?;
+            if let Some(a) = &app {
+                if !a.note.trim().is_empty() && !ra.quiet {
+                    eprintln!("boxpi: apps/{app_name}.toml -> {}", a.note.trim());
+                }
+                if !a.profile.is_empty() && a.profile != ra.profile {
+                    return Err(format!(
+                        "apps/{app_name}.toml was reviewed against profile `{}` but you are running `{}`; \
+                         switching profiles means switching security posture -- edit the app file explicitly",
+                        a.profile, ra.profile
+                    ));
+                }
+            }
+            (app, app_name, None)
+        };
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     #[allow(unused_mut)]
     let mut spec = policy::resolve(
@@ -800,7 +1081,7 @@ fn run_command(args: &[OsString], learn_mode: bool) -> Result<i32, String> {
         .clone()
         .unwrap_or_else(|| spec.home.label().to_string());
     if !ra.quiet {
-        print_summary(&spec, &compiled, degraded.as_deref());
+        print_summary(&spec, &compiled, degraded.as_deref(), env_name.as_deref());
     }
     if ra.dry_run {
         for line in compiled.argv_strings() {
@@ -909,8 +1190,12 @@ fn run_command(args: &[OsString], learn_mode: bool) -> Result<i32, String> {
             if let Some((first, _)) = top.first() {
                 let base = first.split('/').next().unwrap_or("");
                 if !base.is_empty() {
+                    let hint = match &env_name {
+                        Some(e) => format!("envs/{e}.toml"),
+                        None => "apps/<key>.toml".to_string(),
+                    };
                     eprintln!(
-                        "boxpi:   to write them back into the real directory: --passthrough ~/{base}  or add it to apps/<key>.toml"
+                        "boxpi:   to write them back into the real directory: --passthrough ~/{base}  or add it to {hint}"
                     );
                 }
             }
