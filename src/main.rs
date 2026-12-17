@@ -60,7 +60,7 @@ usage:
   boxpi run <profile> [options] -- <command...>  run inside the sandbox
   boxpi create <profile> --name <env> [--from-app NAME] [--rw PATH] [--ro PATH] [--force]
                                                  write envs/<env>.toml (named environment)
-  boxpi enter <env> [--rw PATH] [--ro PATH] [--cwd-rw] [--dry-run] [--quiet] [--no-log] [-- <command...>]
+  boxpi enter <env> [--rw PATH] [--ro PATH] [--cwd-rw] [--no-rc] [--dry-run] [--quiet] [--no-log] [-- <command...>]
                                                  enter a named environment (default: $SHELL -l)
   boxpi learn <profile> [options] -- <command...> run once, suggest apps/<app>.toml grants
   boxpi probe [<profile>|<env>] [--name K]       boundary self-test (red/green table)
@@ -867,6 +867,7 @@ struct EnterArgs {
     rw: Vec<String>,
     ro: Vec<String>,
     cwd_rw: bool,
+    no_rc: bool,
     dry_run: bool,
     log: bool,
     quiet: bool,
@@ -878,6 +879,7 @@ fn parse_enter(args: &[OsString]) -> Result<EnterArgs, String> {
     let mut rw = Vec::new();
     let mut ro = Vec::new();
     let mut cwd_rw = false;
+    let mut no_rc = false;
     let mut dry_run = false;
     let mut log = true;
     let mut quiet = false;
@@ -912,6 +914,7 @@ fn parse_enter(args: &[OsString]) -> Result<EnterArgs, String> {
                 );
             }
             "--cwd-rw" => cwd_rw = true,
+            "--no-rc" => no_rc = true,
             "--dry-run" => dry_run = true,
             "--no-log" => log = false,
             "--quiet" => quiet = true,
@@ -933,16 +936,35 @@ fn parse_enter(args: &[OsString]) -> Result<EnterArgs, String> {
         i += 1;
     }
     let name = name.ok_or(
-        "usage: boxpi enter <env> [--rw PATH] [--ro PATH] [--cwd-rw] [--dry-run] [--quiet] [--no-log] [-- <command...>]",
+        "usage: boxpi enter <env> [--rw PATH] [--ro PATH] [--cwd-rw] [--no-rc] [--dry-run] [--quiet] [--no-log] [-- <command...>]",
     )?;
-    Ok(EnterArgs { name, rw, ro, cwd_rw, dry_run, log, quiet, command })
+    Ok(EnterArgs { name, rw, ro, cwd_rw, no_rc, dry_run, log, quiet, command })
 }
 
-fn default_shell_command() -> Vec<OsString> {
+fn default_shell_command(no_rc: bool) -> Vec<OsString> {
     let shell = std::env::var_os("SHELL")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| OsString::from("/bin/sh"));
-    vec![shell, OsString::from("-l")]
+    if !no_rc {
+        return vec![shell, OsString::from("-l")];
+    }
+    // Opt-out for host rc files that assume host-only paths: clean interactive.
+    let name = PathBuf::from(&shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let mut cmd = vec![shell];
+    match name.as_str() {
+        "zsh" => cmd.push(OsString::from("-f")),
+        "bash" => {
+            cmd.push(OsString::from("--noprofile"));
+            cmd.push(OsString::from("--norc"));
+        }
+        "fish" => cmd.push(OsString::from("--no-config")),
+        _ => {}
+    }
+    cmd
 }
 
 fn cmd_enter(args: &[OsString]) -> Result<i32, String> {
@@ -956,7 +978,7 @@ fn cmd_enter(args: &[OsString]) -> Result<i32, String> {
     // Validate the posture before compiling anything.
     let _ = policy::load_profile(&env.profile)?;
     let command = if ea.command.is_empty() {
-        default_shell_command()
+        default_shell_command(ea.no_rc)
     } else {
         ea.command
     };

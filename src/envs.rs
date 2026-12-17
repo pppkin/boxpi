@@ -20,6 +20,15 @@ const ALLOW: &[&str] = &[
     "SHELL",
     "USER",
     "LOGNAME",
+    // Terminal capability metadata (no secrets): without TERMINFO/COLORTERM a
+    // non-system TERM such as xterm-ghostty has no terminfo inside the box, so
+    // line editors and TUIs lose backspace/colours.
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "COLORTERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "COLORFGBG",
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",
     "XDG_SESSION_DESKTOP",

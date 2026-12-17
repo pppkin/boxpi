@@ -10,7 +10,7 @@ boxpi 为每一条工作流准备一个家：命名环境把安全姿态与工�
 | Environment | `envs/<name>.toml` | 长期工作区：必填 `profile` + 追加式授权；persist key `<profile>:<name>` |
 | App patch | `apps/<program>.toml` | 可选按程序补丁，由 `boxpi run` 套用 |
 
-`boxpi enter <name>` 把环境编译一次，然后在生成的沙盒里启动 shell（或指定命令）；所有子进程共享同一个 HOME、授权集合与环境变量。打开 shell 期间环境持有 per-key flock 租约，同一环境的第二次进入会明确报错；多开 shell 请用 boxpi 外的 tmux。
+`boxpi enter <name>` 把环境编译一次，然后在生成的沙盒里启动 shell（或指定命令）。默认启动登录 shell（`$SHELL -l`），保留你的 alias、prompt 与 shell 配置；需要干净 shell 时加 `--no-rc`（`zsh -f`、`bash --norc`、`fish --no-config`）不加载宿主 rc。所有子进程共享同一个 HOME、授权集合与环境变量。打开 shell 期间环境持有 per-key flock 租约，同一环境的第二次进入会明确报错；多开 shell 请用 boxpi 外的 tmux。
 
 环境刻意不绑定单个项目目录：`enter` 绝不自动把当前目录加入 `rw`（cwd）；工作区要显式写入 `rw = ["~/projects"]`，或用 `--rw PATH` / `--ro PATH` 追加，一次性需求用 `--cwd-rw`。
 

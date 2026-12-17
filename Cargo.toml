@@ -1,6 +1,6 @@
 [package]
 name = "boxpi"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "policy compiler + launcher for bubblewrap sandboxes"
 repository = "https://github.com/pppkin/boxpi"

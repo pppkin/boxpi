@@ -236,8 +236,10 @@ fn ensure_private_parents(home: &Path, target: &Path) -> Result<bool, String> {
 /// target). Existing private entries are never clobbered.
 const HOME_READONLY_LINKS: &[&str] = &[
     ".rustup",
+    ".cargo/bin",
     ".cargo/config.toml",
     ".cargo/config",
+    ".cargo/env",
     ".gitconfig",
     ".config/git/config",
     ".nvm",
@@ -248,8 +250,10 @@ const HOME_READONLY_LINKS: &[&str] = &[
     ".sdkman",
     ".ghcup",
     ".deno",
+    ".dotnet",
     ".bun/install/global",
     ".local/share/uv",
+    ".local/share/zinit",
     ".bashrc",
     ".bash_profile",
     ".zshrc",

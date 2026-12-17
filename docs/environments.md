@@ -16,8 +16,10 @@ itself — threat model, mask tables, accepted gaps — is
 | App patch | `apps/<program>.toml` | optional per-program patch applied by `boxpi run` |
 
 `boxpi enter <name>` compiles the environment once and executes your shell (or
-a command) inside the resulting sandbox. Every child process inherits the same
-HOME, grants and environment. The environment holds a per-key flock lease while
+a command) inside the resulting sandbox. The default is a login shell
+(`$SHELL -l`) so your aliases and prompt keep working; pass `--no-rc` for a
+clean shell (`zsh -f`, `bash --norc`, `fish --no-config`) without host rc files.
+Every child process inherits the same HOME, grants and environment. The environment holds a per-key flock lease while
 the shell is open; a second entry into the same environment fails with a clear
 message. Use tmux outside boxpi for multiple shells.
 
