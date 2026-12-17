@@ -795,6 +795,29 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     #[cfg(target_os = "macos")]
     ttys.extend(stdio_tty_devices());
     emit_tty_ioctl_rules(&mut p, &ttys);
+    if spec.pty {
+        // Opt-in (app/env `pty = true`): terminal multiplexers allocate a pty
+        // via /dev/ptmx and open the kernel-assigned slave /dev/ttysNNN
+        // read-write + ioctl (termios/winsize). Both are denied by the global
+        // `(deny file-write*)` / `(deny default)` otherwise, which tmux reports
+        // as "create window failed: fork failed: Operation not permitted".
+        rule(&mut p, "allow file-write*", "literal", Path::new("/dev/ptmx"));
+        rule(&mut p, "allow file-ioctl", "literal", Path::new("/dev/ptmx"));
+        p.push_str("(allow file-write* (regex \"^/dev/ttys[0-9]+$\"))\n");
+        p.push_str("(allow file-ioctl (regex \"^/dev/ttys[0-9]+$\"))\n");
+        // A multiplexer server/client talk over a unix socket they create in
+        // the box's own writable dirs; `network-outbound` is restricted to
+        // remote IP otherwise, so Unix socket connects fail with EPERM. Only
+        // the box's private dirs are opened (host tmux/docker sockets stay
+        // denied: container denies are emitted later and last-match-wins).
+        for d in [&home_env, &tmp, &run] {
+            rule(&mut p, "allow network-outbound", "subpath", d);
+        }
+        notes.push(
+            "pty: /dev/ptmx + /dev/ttysNNN write/ioctl granted; unix-socket outbound inside the box's private HOME/TMPDIR/XDG_RUNTIME_DIR allowed (terminal multiplexers; existing host /dev/ttys* share the path space)"
+                .to_string(),
+        );
+    }
     if spec.net == Net::Host {
         // macOS resolves DNS through mDNSResponder's Unix socket; it is the one
         // host Unix socket a host-network box always needs.
@@ -948,6 +971,12 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     set(&mut env, "CFFIXED_USER_HOME", home_env.display().to_string());
     set(&mut env, "TMPDIR", tmp.display().to_string());
     set(&mut env, "XDG_RUNTIME_DIR", run.display().to_string());
+    if spec.pty {
+        // tmux ignores TMPDIR and defaults to /tmp/tmux-<uid> (on macOS
+        // /private/tmp, the host's socket dir, which is not writable here).
+        // Point it at the box's own tmp so the server and socket stay inside.
+        set(&mut env, "TMUX_TMPDIR", tmp.display().to_string());
+    }
     if let Some(sock) = &dbus_socket {
         set(
             &mut env,
@@ -1063,6 +1092,7 @@ mod tests {
             narrow_rebind: vec![narrow],
             mach: vec![],
             mach_prefixes: vec![],
+            pty: false,
             env_extra: vec![("BOXPI_TEST".into(), "1".into())],
             rw: vec![rw],
             auto_rw: vec![],
@@ -1245,6 +1275,47 @@ mod tests {
         assert!(rules.contains("(allow file-ioctl (literal \"/dev/ttys042\"))"));
         // Deny-default stays first; the ioctl allow never precedes it.
         assert!(profile.find("(deny default)").unwrap() < profile.find("(allow file-ioctl").unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pty_is_opt_in_and_scoped() {
+        let d = scratch("pty");
+        // Default (pty = false): no pty or unix-socket grants at all.
+        let off = test_spec(&d, HomeMode::Ro, Net::Host, Display::Off);
+        assert!(!off.pty);
+        let dirs = test_dirs(&d);
+        let c = compile(&off, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(!profile.contains("/dev/ptmx"));
+        assert!(!profile.contains("/dev/ttys[0-9]"));
+        let envs = args_strings(&c);
+        assert!(!envs.iter().any(|e| e.starts_with("TMUX_TMPDIR=")));
+
+        // Opt-in: /dev/ptmx + slave /dev/ttysNNN write/ioctl, unix socket
+        // outbound only inside the box's private dirs, TMUX_TMPDIR redirected.
+        let mut on = test_spec(&d, HomeMode::Ro, Net::Host, Display::Off);
+        on.pty = true;
+        let c = compile(&on, &dirs, &Runtime::default()).unwrap();
+        let profile = c.args[1].to_string_lossy().to_string();
+        assert!(profile.contains("(allow file-write* (literal \"/dev/ptmx\"))"));
+        assert!(profile.contains("(allow file-ioctl (literal \"/dev/ptmx\"))"));
+        assert!(profile.contains("(allow file-write* (regex \"^/dev/ttys[0-9]+$\"))"));
+        assert!(profile.contains("(allow file-ioctl (regex \"^/dev/ttys[0-9]+$\"))"));
+        assert!(profile.contains("(allow network-outbound (subpath \""));
+        assert!(!profile.contains("(allow network-outbound (literal \"/private/tmp"));
+        // The unix-socket allow must come after the global write deny and
+        // before the hard container-socket denies (last match wins).
+        let deny_w = profile.find("(deny file-write*)\n").unwrap();
+        let allow_pty = profile.find("(allow file-write* (literal \"/dev/ptmx\"))").unwrap();
+        assert!(deny_w < allow_pty);
+        let envs = args_strings(&c);
+        let tmpdir = envs
+            .iter()
+            .find_map(|e| e.strip_prefix("TMUX_TMPDIR="))
+            .expect("TMUX_TMPDIR set when pty is on");
+        assert!(tmpdir.contains("/tmp") && !tmpdir.starts_with("/private/tmp"));
+        assert!(c.notes.iter().any(|n| n.contains("pty:")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

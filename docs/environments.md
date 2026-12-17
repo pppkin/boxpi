@@ -222,6 +222,7 @@ mask_read = []             # additive masks only; cannot remove defaults
 env = { GIT_SSH_COMMAND = "ssh -F /dev/null" }  # literal env vars
 mach = []                  # macOS mach-lookup global names (allowlist)
 mach_prefixes = []         # macOS prefixes ending in `.`
+pty = true                 # add-only: allow PTY allocation + unix-socket outbound inside the box's private dirs (tmux & co)
 note = "print this note at launch"
 ```
 
@@ -245,6 +246,13 @@ An environment is validated by the same `resolve()` path as an app patch:
   expanded to the host home; otherwise the value is passed verbatim. Variables
   such as `*_TOKEN`, `*_API_KEY`, `SSH_AUTH_SOCK` and the session bus are
   dropped by the host env allowlist.
+- `pty` is off by default and only takes effect when declared: on macOS it
+  grants `/dev/ptmx` and slave `/dev/ttysNNN` write/ioctl, points
+  `TMUX_TMPDIR` at the box's private tmp, and allows unix-socket outbound
+  inside the box's private HOME/TMPDIR/XDG_RUNTIME_DIR (host tmux/docker
+  sockets stay denied). The tradeoff is that host `/dev/ttys*` devices of the
+  same user share the path space; without it tmux fails with `Operation not
+  permitted`.
 
 ### State, HOME and filesystem grants
 

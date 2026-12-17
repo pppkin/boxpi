@@ -172,6 +172,7 @@ mask_read = []             # 只能追加掩蔽，不能移除默认项
 env = { GIT_SSH_COMMAND = "ssh -F /dev/null" }  # 字面量环境变量
 mach = []                  # macOS mach-lookup 全局服务名（白名单）
 mach_prefixes = []         # macOS 以 `.` 结尾的前缀
+pty = true                 # 追加：允许分配 pty + 盒内私有目录的 unix socket 出站（tmux 等终端复用器）
 note = "启动摘要里打印的备注"
 ```
 
@@ -183,6 +184,7 @@ note = "启动摘要里打印的备注"
 - `narrow` 必须指向一个已存在、确实被掩蔽的普通文件，并填写 `reason`；不能解封机密/身份目录树（`~/.ssh`、`~/.gnupg`、`~/.aws`、Keychain、浏览器配置、`id_*`、`*.pem`、`*.key`……），不能是目录；它只移除 `mask_read` 条目，执行面保持只读。
 - `mach`/`mach_prefixes` 只能追加；剪贴板、`securityd`/Keychain、TCC 与 window-server 服务是代码级硬黑名单，任何文件、CLI 选项或 app 补丁都无法授权。
 - `env` 是字面量（绝不从宿主继承）；值以 `~/` 开头会展开为宿主家目录，其他值原样传入；宿主 env 白名单会丢弃 `*_TOKEN`、`*_API_KEY`、`SSH_AUTH_SOCK` 与会话总线等变量。
+- `pty` 默认关闭，显式声明后才生效：macOS 上开放 `/dev/ptmx` 与从设备 `/dev/ttysNNN` 的写/ioctl，并把 `TMUX_TMPDIR` 指到盒内私有 tmp；同时放行盒内私有 HOME/TMPDIR/XDG_RUNTIME_DIR 下的 unix socket 出站连接（宿主 tmux/docker socket 仍被拒）。代价是宿主同用户的 `/dev/ttys*` 设备共享同一路径空间；不声明则 tmux 会报 `Operation not permitted`。
 
 ### 状态、HOME 与文件系统授权
 

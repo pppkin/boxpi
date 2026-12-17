@@ -728,6 +728,7 @@ mod tests {
             narrow_rebind: vec![],
             mach: vec![],
             mach_prefixes: vec![],
+            pty: false,
             env_extra: vec![],
             rw: vec![],
             auto_rw: vec![],

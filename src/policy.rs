@@ -162,6 +162,10 @@ pub struct Profile {
     pub userns: UsernsMode,
     #[serde(default)]
     pub devices: Vec<Device>,
+    /// Allocate PTYs (terminal multiplexers like tmux) and allow unix-socket
+    /// outbound connections inside the box's own private dirs. Opt-in, default off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pty: bool,
     #[serde(default)]
     pub rw: Vec<String>,
     /// additions only: defaults from `DEFAULT_MASK_READ` always apply
@@ -221,6 +225,10 @@ fn default_userns() -> UsernsMode {
     UsernsMode::Deny
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Per-app override (`apps/<name>.toml`). Deliberately cannot express "unmask".
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -257,6 +265,11 @@ pub struct AppOverride {
     /// prefix would cover a hard-denied service.
     #[serde(default)]
     pub mach_prefixes: Vec<String>,
+    /// Additive opt-in: allow PTY allocation (`/dev/ptmx` + slave `/dev/ttysNNN`)
+    /// and unix-socket outbound connections inside the box's private dirs
+    /// (needed by tmux and other terminal multiplexers)
+    #[serde(default)]
+    pub pty: bool,
     /// Why those paths are unmasked (mandatory whenever `narrow` is non-empty)
     #[serde(default)]
     pub reason: String,
@@ -296,6 +309,8 @@ pub struct EnvFile {
     pub mach: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mach_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pty: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -317,6 +332,7 @@ impl EnvFile {
             narrow: self.narrow.clone(),
             mach: self.mach.clone(),
             mach_prefixes: self.mach_prefixes.clone(),
+            pty: self.pty,
             reason: self.reason.clone(),
             env: self.env.clone(),
             note: self.note.clone(),
@@ -335,6 +351,7 @@ impl EnvFile {
             narrow: app.narrow.clone(),
             mach: app.mach.clone(),
             mach_prefixes: app.mach_prefixes.clone(),
+            pty: app.pty,
             reason: app.reason.clone(),
             note: app.note.clone(),
             env: app.env.clone(),
@@ -701,6 +718,8 @@ pub struct Spec {
     pub mach: Vec<String>,
     /// macOS mach-lookup global-name prefixes granted by this app patch
     pub mach_prefixes: Vec<String>,
+    /// Opt-in pty + box-private unix socket capability (terminal multiplexers)
+    pub pty: bool,
     pub env_extra: Vec<(String, String)>,
     pub rw: Vec<PathBuf>,
     /// rw paths that were added automatically from the cwd by a profile.
@@ -823,6 +842,19 @@ impl Spec {
                 "unmasked (app scope, this key only): {} -- the file is readable/writable inside the box",
                 n.display()
             ));
+        }
+        if self.pty {
+            if macos {
+                v.push(
+                    "pty: /dev/ptmx + /dev/ttysNNN write/ioctl granted; unix-socket outbound inside the box's private HOME/TMPDIR/XDG_RUNTIME_DIR allowed (terminal multiplexers). Existing host /dev/ttys* share the path space; host tmux/docker sockets stay denied"
+                        .to_string(),
+                );
+            } else {
+                v.push(
+                    "pty: unix-socket outbound inside the box's private HOME/TMPDIR/XDG_RUNTIME_DIR allowed (terminal multiplexers); /dev/ptmx comes from bwrap --dev /dev"
+                        .to_string(),
+                );
+            }
         }
         if !self.mach.is_empty() || !self.mach_prefixes.is_empty() {
             let mut svcs: Vec<String> = self.mach.clone();
@@ -1173,6 +1205,7 @@ pub fn resolve(
     let net = ov.net.unwrap_or(profile.net);
     let display = ov.display.unwrap_or(profile.display);
     let userns = ov.userns.unwrap_or(profile.userns);
+    let pty = profile.pty || app.map(|a| a.pty).unwrap_or(false);
 
     // ---- masks ------------------------------------------------------------
     let mut read_pats: BTreeSet<&str> = DEFAULT_MASK_READ.iter().copied().collect();
@@ -1569,6 +1602,7 @@ pub fn resolve(
         narrow_rebind,
         mach,
         mach_prefixes,
+        pty,
         env_extra,
         rw: rw.into_iter().collect(),
         auto_rw,
@@ -1956,6 +1990,34 @@ mod tests {
     fn unknown_key_fails_closed() {
         let bad = "home = \"ro\"\ndisplay = \"none\"\ndbus = \"none\"\naudio = \"none\"\ninput = \"none\"\nnet = \"host\"\nseccomp = \"std\"\nallow_ssh = true\n";
         assert!(toml::from_str::<Profile>(bad).is_err());
+    }
+
+    #[test]
+    fn pty_is_additive_and_defaults_off() {
+        let off = parse_env("p", "profile = \"agent\"").unwrap();
+        assert!(!off.pty);
+        assert!(!off.grants().pty);
+        let on = parse_env("p", "profile = \"agent\"\npty = true").unwrap();
+        assert!(on.pty);
+        assert!(on.grants().pty);
+        let app: AppOverride = toml::from_str("pty = true").unwrap();
+        assert!(app.pty);
+        let round = EnvFile::from_app("agent", &app);
+        assert!(round.pty);
+        // false is omitted from serialized env files; true round-trips.
+        let s = toml::to_string(&off).unwrap();
+        assert!(!s.contains("pty"));
+        let s = toml::to_string(&on).unwrap();
+        assert!(s.contains("pty = true"));
+        // resolve folds app/env opt-in into the spec
+        let d = scratch("pty-resolve");
+        let p = base_profile();
+        let ov = Overrides::default();
+        let cmd = vec!["/bin/true".into()];
+        let spec = resolve("agent", &p, Some(&on.grants()), "k", cmd.clone(), d.clone(), &ov).unwrap();
+        assert!(spec.pty);
+        let spec = resolve("agent", &p, None, "k", cmd, d.clone(), &ov).unwrap();
+        assert!(!spec.pty);
     }
 
     #[test]
