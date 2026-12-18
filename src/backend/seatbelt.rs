@@ -1008,10 +1008,21 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     for (k, v) in &spec.env_extra {
         set(&mut env, k, v.clone());
     }
+    // ---- in-box boundary manifest ----------------------------------------
+    // Written into the box's private XDG_RUNTIME_DIR so processes inside (an
+    // agent) can read the effective grants instead of probing by trial writes.
+    let boundary_path = run.join("boxpi-boundary.txt");
+    std::fs::write(&boundary_path, spec.boundary_manifest(home_label, &notes))
+        .map_err(|e| format!("boundary manifest {}: {e}", boundary_path.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&boundary_path, std::fs::Permissions::from_mode(0o400));
+    }
     for (k, v) in [
         ("BOXPI_INSIDE", "1".to_string()),
         ("BOXPI_PROFILE", spec.profile.clone()),
         ("BOXPI_KEY", spec.key.clone()),
+        ("BOXPI_BOUNDARY", boundary_path.display().to_string()),
     ] {
         set(&mut env, k, v);
     }

@@ -127,6 +127,15 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     }
     a.flag_path("--tmpfs", &run_user);
 
+    // ---- in-box boundary manifest ----------------------------------------
+    // Host state root is masked inside the box, so write the manifest on the
+    // host and bind it read-only into the box's private runtime dir.
+    let manifest_host = dirs.root.join("boundary.txt");
+    std::fs::write(&manifest_host, spec.boundary_manifest(spec.home.label(), &[]))
+        .map_err(|e| format!("boundary manifest {}: {e}", manifest_host.display()))?;
+    let manifest_box = run_user.join("boxpi-boundary.txt");
+    a.bind_ro(&manifest_host, &manifest_box);
+
     // ---- home -------------------------------------------------------------
     match spec.home {
         HomeMode::Ro => {
@@ -346,6 +355,7 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         ("BOXPI_INSIDE", "1".to_string()),
         ("BOXPI_PROFILE", spec.profile.clone()),
         ("BOXPI_KEY", spec.key.clone()),
+        ("BOXPI_BOUNDARY", manifest_box.display().to_string()),
     ] {
         env.retain(|(x, _)| x != k);
         env.push((k.to_string(), v));

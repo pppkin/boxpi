@@ -870,6 +870,75 @@ impl Spec {
         }
         v
     }
+
+    /// Plain-text manifest of the effective boundary, written into the box at
+    /// launch and exposed as `$BOXPI_BOUNDARY`. Processes inside can read the
+    /// exact grants/masks instead of probing by trial-and-error writes.
+    pub fn boundary_manifest(&self, home_label: &str, extra_notes: &[String]) -> String {
+        fn paths(v: &[PathBuf]) -> String {
+            if v.is_empty() {
+                "none".to_string()
+            } else {
+                v.iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        }
+        let mut s = String::new();
+        s.push_str("# boxpi boundary manifest (generated at launch; effective policy inside this box)\n");
+        s.push_str(&format!(
+            "profile={}\nkey={}\nhome={}\nnet={:?}\ndisplay={}\ndbus={:?}\naudio={:?}\nseccomp={:?}\nuserns={:?}\ncache={}\n",
+            self.profile,
+            self.key,
+            home_label,
+            self.net,
+            self.display.label(),
+            self.dbus,
+            self.audio,
+            self.seccomp,
+            self.userns,
+            self.cache.label()
+        ));
+        let mut rw = self.rw.clone();
+        for p in &self.auto_rw {
+            if !rw.contains(p) {
+                rw.push(p.clone());
+            }
+        }
+        s.push_str(&format!("rw (host-writable): {}\n", paths(&rw)));
+        s.push_str(&format!("passthrough (host-writable bind): {}\n", paths(&self.passthrough)));
+        s.push_str(&format!("ro (host-read-only view): {}\n", paths(&self.ro)));
+        s.push_str(&format!("narrow (app-scoped unmask): {}\n", paths(&self.narrow)));
+        s.push_str(&format!("shared_caches (host-writable): {}\n", paths(&self.shared_caches)));
+        s.push_str(&format!("mask_read_dirs (hidden/EPERM): {}\n", paths(&self.mask_read_dirs)));
+        s.push_str(&format!("mask_read_files (hidden/EPERM): {}\n", paths(&self.mask_read_files)));
+        s.push_str(&format!("mask_exec_dirs (writes denied): {}\n", paths(&self.mask_exec_dirs)));
+        s.push_str(&format!("mask_exec_files (writes denied): {}\n", paths(&self.mask_exec_files)));
+        s.push_str(&format!("mask_exec_bins (writes denied): {}\n", paths(&self.mask_exec_bins)));
+        if !self.mach.is_empty() || !self.mach_prefixes.is_empty() {
+            let mut svcs = self.mach.clone();
+            svcs.extend(self.mach_prefixes.iter().map(|p| format!("{p}*")));
+            s.push_str(&format!("mach (macOS XPC allowlist): {}\n", svcs.join(" ")));
+        }
+        if !self.env_extra.is_empty() {
+            let keys: Vec<&str> = self.env_extra.iter().map(|(k, _)| k.as_str()).collect();
+            s.push_str(&format!("env_set: {}\n", keys.join(" ")));
+        }
+        s.push_str("notes:\n");
+        for n in self.notes().iter().chain(extra_notes.iter()) {
+            s.push_str(&format!("- {n}\n"));
+        }
+        s.push_str(
+            "# Writes outside the rw/passthrough/shared_caches list are denied by policy\n\
+             # (EPERM on macOS; EROFS or vanish into a tmp-overlay on Linux) -- that is\n\
+             # expected, not a bug. Do not hammer denied paths or try to change the\n\
+             # sandbox from inside; requested capabilities are host-side edits to the\n\
+             # env/app file. Full red/green self-test (run on the HOST):\n\
+             #   boxpi probe <env|profile>\n",
+        );
+        s
+    }
 }
 
 pub fn home_dir() -> PathBuf {

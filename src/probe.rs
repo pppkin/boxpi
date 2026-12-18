@@ -22,6 +22,15 @@ const RO_PROBE_BODY: &str = "boxpi-ro-probe-original\n";
 const CACHE_PROBE_BODY: &str = "boxpi-cache-probe\n";
 
 pub fn run(args: &[OsString]) -> Result<i32, String> {
+    if std::env::var_os("BOXPI_INSIDE").is_some() {
+        let manifest = std::env::var("BOXPI_BOUNDARY")
+            .unwrap_or_else(|_| "$BOXPI_BOUNDARY (not set)".to_string());
+        return Err(format!(
+            "boxpi probe must run on the host: BOXPI_INSIDE is set and a box cannot re-apply its own \
+             profile from inside. The effective policy of this box is readable at {manifest}; on the \
+             host run `boxpi probe <env|profile>` for the red/green boundary table."
+        ));
+    }
     let mut target = "agent".to_string();
     let mut key = None;
     let mut i = 0;

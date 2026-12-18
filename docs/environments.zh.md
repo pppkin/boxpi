@@ -200,6 +200,7 @@ note = "启动摘要里打印的备注"
 - **macOS**：Seatbelt 没有 overlayfs，所以 `overlay-persist` 映射为持久私有 HOME（`dir-persist`，位于 `.../<key>/home`），未授权的宿主路径写入以 EPERM 失败。显式 `ro`/`rw`/`passthrough`/`narrow`/共享缓存宿主路径会以同名相对路径 symlink 进私有 HOME（`$HOME/.pi -> /Users/x/.pi`）；已有的容器本地同名条目会改名为 `<name>.boxpi-local`，绝不删除。
 - **机密**：`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.kube`、Keychain、浏览器配置、agent auth 文件等默认被掩蔽（Linux 为空内容，macOS 为 EPERM）。`narrow` 只能解封非身份文件；完整清单见 [boundary.zh.md](boundary.zh.md) §6.6。
 - **共享包缓存**：`cache = "shared"` 的 profile 会把已有包缓存（`~/.cache/pip`、`~/.cache/uv`、`~/.cache/node-gyp`、`~/.npm/_cacache`、`~/.npm/_npx`、`~/.cargo/registry`、`~/.cargo/git`、`~/.bun/install/cache`、Homebrew/pnpm 缓存等）作为宿主可写共享视图；`mask_read` 仍优先于共享缓存。`agent` 与 `agent-gui` 用 `shared`；`game`、`browser`、`productivity`、`untrusted` 保持 private。
+- **盒内边界清单**：每次启动都会把实际生效的策略（profile、rw/passthrough/ro/narrow/shared caches、mask、限制与 notes）写进一个只读文件，并在盒内通过 `$BOXPI_BOUNDARY` 暴露其路径（macOS `.../<key>/run/boxpi-boundary.txt`，Linux `/run/user/<uid>/boxpi-boundary.txt`）。盒内进程应先读它，不要靠试写摸边界：被拒绝（macOS EPERM、Linux EROFS / 写入消失）是策略而非故障。`boxpi probe` 必须在宿主机运行，盒内调用会直接拒绝并指向该清单。
 - **`passthrough` vs `ro`**：`passthrough` 是真实可写宿主绑定，适合必须共享的状态；除非双方必须无锁并发写，优先用 `ro` + 更窄的 `rw` 子目录。
 - **`boxpi run` 选项**：`--name K`（persist key）、`--app NAME`（补丁）、`--ephemeral`（全新状态）、`--home`、`--net`、`--display`、`--userns`、`--mem`、`--tasks`、`--cpu`、`--cpu-time`、`--no-limits`、`--device`、`--rw`、`--passthrough`、`--ro`、`--rw-cwd`、`--dry-run`、`--no-log`、`--quiet`。
 

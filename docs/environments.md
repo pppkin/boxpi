@@ -288,6 +288,14 @@ An environment is validated by the same `resolve()` path as an app patch:
 - **`passthrough` vs `ro`**: `passthrough` is a real writable host bind, useful
   for state that truly must be shared; prefer `ro` plus a narrow `rw`
   subdirectory unless both sides need concurrent writes without locking.
+- **In-box boundary manifest**: every launch renders the effective policy
+  (profile, rw/passthrough/ro/narrow/shared caches, masks, limits and notes)
+  into a read-only file and exposes its path as `$BOXPI_BOUNDARY` inside the
+  box (macOS `.../<key>/run/boxpi-boundary.txt`, Linux
+  `/run/user/<uid>/boxpi-boundary.txt`). Processes inside should read it
+  instead of probing with writes: denials (EPERM on macOS, EROFS/vanish on
+  Linux) are policy, not breakage. `boxpi probe` must run on the host; invoked
+  inside a box it refuses and points at the manifest.
 - **`boxpi run` options**: `--name K` (persist key), `--app NAME` (patch),
   `--ephemeral` (fresh state), `--home`, `--net`, `--display`, `--userns`,
   `--mem`, `--tasks`, `--cpu`, `--cpu-time`, `--no-limits`, `--device`,
