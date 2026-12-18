@@ -374,7 +374,7 @@ fsize/`cpu_time=600`/`nofile=1024`; `agent*`/`browser`/`productivity`
 ~/.steam/steam/config/ssfn*  ~/.local/share/Steam/config/loginusers.vdf
 ~/.config/discord  ~/.local/share/TelegramDesktop/tdata  ~/.thunderbird  ~/.config/signal
 ~/.bitcoin  ~/.electrum
-~/.bash_history  ~/.zsh_history  ~/.local/share/fish/fish_history  ~/.python_history  ~/.lesshst
+~/.bash_history  ~/.zsh_history  ~/.local/share/fish  ~/.python_history  ~/.lesshst
 ```
 
 On Linux every masked path is readable as **empty content** (0-byte file /
@@ -423,8 +423,11 @@ reboot swapon swapoff unshare setns pivot_root chroot`
 (game/prod use `std`; here `kernel.io_uring_disabled=0`).
 
 Also fixed: `--unshare-user --disable-userns --assert-userns-disabled` (measured:
-`unshare -U` inside → ENOSPC), `--new-session` (blocks TIOCSTI), `--die-with-parent`,
-and `--as-pid-1` is not used (we want bwrap's reaper).
+`unshare -U` inside → ENOSPC), `--new-session` for non-interactive launches
+(blocks TIOCSTI; omitted when boxpi's stdio is a tty so interactive shells keep
+the controlling terminal and job control — modern Linux blocks unprivileged
+TIOCSTI via `dev.tty.legacy_tiocsti=0`), `--die-with-parent`, and `--as-pid-1`
+is not used (we want bwrap's reaper).
 
 ## 10. Profile matrix
 

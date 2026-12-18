@@ -407,7 +407,11 @@ pub const DEFAULT_MASK_READ: &[&str] = &[
     "~/.electrum",
     "~/.bash_history",
     "~/.zsh_history",
-    "~/.local/share/fish/fish_history",
+    // Mask fish's whole data dir, not just the history file: a file-level
+    // mask is a bind-mount point, and fish 4 saves history atomically via
+    // temp-file + rename(2), which fails EBUSY on a mount point after every
+    // command. A tmpfs directory keeps history empty/private and writable.
+    "~/.local/share/fish",
     "~/.python_history",
     "~/.lesshst",
 ];
@@ -1361,7 +1365,13 @@ pub fn resolve(
                             p.display()
                         ));
                     }
-                    if mask_exec_files.contains(&p)
+                    // Exec-surface dirs stay off-limits. A file listed as an
+                    // exec-surface file may only be narrowed when it is also a
+                    // direct secret-read mask (e.g. ~/.npmrc): narrowing removes
+                    // the blanking rule, while the exec mask still binds it
+                    // host-read-only (never writable, never a write channel).
+                    let also_read_masked = mask_read_files.contains(&p);
+                    if (mask_exec_files.contains(&p) && !also_read_masked)
                         || mask_exec_dirs.iter().any(|d| p == *d || p.starts_with(d))
                     {
                         return Err(format!(

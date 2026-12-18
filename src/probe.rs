@@ -980,9 +980,25 @@ fn linux_batch(args: &[OsString]) -> Result<i32, String> {
     c.check("list ~/.gnupg", matches!(gnupg, Ok(0) | Err(_)), "");
 
     // --- overlay uppers must not be visible -------------------------------
-    let up = home.join(".local/state/boxpi");
-    let n = std::fs::read_dir(&up).map(|r| r.count()).unwrap_or(0);
-    c.check("overlay uppers hidden", n == 0, &format!("{n} entries"));
+    // Check both the active state root (XDG_STATE_HOME aware) and the default
+    // ~/.local/state/boxpi: a custom state root must not leave older keys visible.
+    let mut roots = vec![home.join(".local/state/boxpi"), state::state_root()];
+    roots.sort();
+    roots.dedup();
+    let mut leaks: Vec<String> = Vec::new();
+    for p in &roots {
+        if let Ok(mut rd) = std::fs::read_dir(p) {
+            if rd.next().is_some() {
+                leaks.push(format!("{} readable (LEAK)", p.display()));
+            }
+        }
+    }
+    let hidden_detail = if leaks.is_empty() {
+        "0 entries".to_string()
+    } else {
+        leaks.join("; ")
+    };
+    c.check("overlay uppers hidden", leaks.is_empty(), &hidden_detail);
 
     // --- IPC --------------------------------------------------------------
     // Derive the runtime dir from the real uid instead of hardcoding 1000:

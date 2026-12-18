@@ -8,7 +8,7 @@ use crate::backend::{Backend, Compiled, Runtime};
 use crate::envs;
 use crate::policy::{Audio, Dbus, Device, Display, HomeMode, Input, Net, SeccompMode, Spec, UsernsMode};
 use crate::seccomp;
-use crate::state::{state_root, KeyDirs};
+use crate::state::{sanitize, state_root, KeyDirs};
 
 /// Fixed fd number the seccomp program is parked on before exec.
 const SECCOMP_FD: i32 = 95;
@@ -71,6 +71,18 @@ kill "$XPID" 2>/dev/null
 exit $rc
 "#;
 
+/// Linux hostnames are capped at 64 bytes including NUL; a named environment
+/// `profile:name` can exceed that with a valid 64-char env name, which makes
+/// bwrap fail with `sethostname: Invalid argument`. Sanitise and truncate.
+fn box_hostname(key: &str) -> String {
+    let mut h = format!("boxpi-{}", sanitize(key));
+    const MAX: usize = 63;
+    if h.len() > MAX {
+        h.truncate(MAX);
+    }
+    h
+}
+
 pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, String> {
     let run_user = PathBuf::from(format!("/run/user/{}", spec.uid));
     let mut a = A::new();
@@ -87,9 +99,19 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         a.arg("--assert-userns-disabled");
     }
     a.arg("--die-with-parent");
-    a.arg("--new-session");
+    // bwrap's --new-session calls setsid(), disconnecting the payload from the
+    // controlling terminal. That is fine (and useful) for non-interactive
+    // launches, but breaks interactive shells/TUIs when boxpi's stdio is a
+    // terminal: bash loses job control and fish aborts with `No TTY for
+    // interactive shell (tcgetpgrp failed)` / `setpgid: ENOTTY`. Keep the
+    // terminal session connected when any standard fd is a tty; TIOCSTI input
+    // injection is blocked by the kernel on modern Linux (legacy_tiocsti=0).
+    let interactive_tty = (0..=2).any(|fd| unsafe { libc::isatty(fd) != 0 });
+    if !interactive_tty {
+        a.arg("--new-session");
+    }
     a.arg("--hostname");
-    a.arg(format!("boxpi-{}", spec.key));
+    a.arg(box_hostname(&spec.key));
     a.arg("--clearenv");
 
     // ---- base filesystem --------------------------------------------------
@@ -153,8 +175,21 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         }
     }
     // hide every app's overlay upper (they live under $HOME and would otherwise
-    // be readable/tamperable from inside the box)
-    a.flag_path("--tmpfs", &state_root());
+    // be readable/tamperable from inside the box). Mask both the active state
+    // root and the default ~/.local/state/boxpi so a custom XDG_STATE_HOME
+    // cannot leave older keys readable.
+    let mut state_paths = vec![state_root(), spec.host_home.join(".local/state/boxpi")];
+    state_paths.sort();
+    state_paths.dedup();
+    state_paths.sort_by_key(|p| (p.components().count(), p.clone()));
+    let mut masked_roots: Vec<PathBuf> = Vec::new();
+    for p in state_paths {
+        if masked_roots.iter().any(|r| p.starts_with(r)) {
+            continue;
+        }
+        a.flag_path("--tmpfs", &p);
+        masked_roots.push(p);
+    }
 
     // ---- container sockets (never granted) --------------------------------
     for p in ["/run/podman", "/run/docker", "/run/containers"] {
@@ -184,6 +219,14 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         a.flag_path("--tmp-overlay", d);
     }
     for f in &spec.mask_exec_files {
+        // A file that is also a secret-read mask (e.g. ~/.npmrc) was already
+        // replaced with a blank read-only stub above. Binding the host file
+        // here would re-expose its content; keep the secret mask in force.
+        // If narrow removed it from mask_read_files, it is bound host-ro here
+        // instead (readable for the app, writes still EROFS).
+        if spec.mask_read_files.contains(f) {
+            continue;
+        }
         a.bind_ro(f, f);
     }
     for b in &spec.mask_exec_bins {
@@ -194,7 +237,12 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
     // file back (rw) after the mask, so an app can read its own credential file
     // (which is also why those credentials should be rotated).
     for p in &spec.narrow_rebind {
-        a.bind_rw(p, p);
+        if spec.mask_exec_files.contains(p) {
+            // Exec-surface targets stay read-only even when narrowed.
+            a.bind_ro(p, p);
+        } else {
+            a.bind_rw(p, p);
+        }
     }
 
 
@@ -332,6 +380,21 @@ pub fn compile(spec: &Spec, dirs: &KeyDirs, rt: &Runtime) -> Result<Compiled, St
         clear_env: false,
         cleanup: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostname_fits_linux_limit_and_is_sanitised() {
+        let long = format!("agent:{}", "a".repeat(64));
+        let h = box_hostname(&long);
+        assert!(h.len() <= 63, "hostname too long: {} bytes", h.len());
+        assert!(h.starts_with("boxpi-"));
+        assert!(!h.contains(':') && !h.contains('/'));
+        assert_eq!(box_hostname("agent:dev"), "boxpi-agent_dev");
+    }
 }
 
 fn glob_paths(dir: &Path, pat: &str) -> Vec<PathBuf> {

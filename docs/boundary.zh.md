@@ -275,7 +275,7 @@ fsize/`cpu_time=600`/`nofile=1024`；`agent*`/`browser`/`productivity`
 ~/.steam/steam/config/ssfn*  ~/.local/share/Steam/config/loginusers.vdf
 ~/.config/discord  ~/.local/share/TelegramDesktop/tdata  ~/.thunderbird  ~/.config/signal
 ~/.bitcoin  ~/.electrum
-~/.bash_history  ~/.zsh_history  ~/.local/share/fish/fish_history  ~/.python_history  ~/.lesshst
+~/.bash_history  ~/.zsh_history  ~/.local/share/fish  ~/.python_history  ~/.lesshst
 ```
 
 Linux 上每个掩蔽路径可读但**内容为空**（0 字节文件 / 空目录）。macOS Seatbelt 没有
@@ -321,7 +321,9 @@ chroot`
 （game/prod 用 `std`；本机 `kernel.io_uring_disabled=0`）。
 
 另外固定：`--unshare-user --disable-userns --assert-userns-disabled`（实测：盒内
-`unshare -U` → ENOSPC）、`--new-session`（防 TIOCSTI）、`--die-with-parent`；
+`unshare -U` → ENOSPC）、`--new-session`（仅非交互启动：防 TIOCSTI；当 boxpi
+的标准流是 TTY 时省略，交互 shell 才能保留控制终端和作业控制；现代 Linux 通过
+`dev.tty.legacy_tiocsti=0` 禁止非特权 TIOCSTI）、`--die-with-parent`；
 `--as-pid-1` 不开（要 bwrap 的 reaper）。
 
 ## 10. Profile 矩阵

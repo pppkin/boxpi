@@ -135,7 +135,7 @@ fn linux_run() -> Result<i32, String> {
     if !ov {
         bad += 1;
     }
-    let _ = std::fs::remove_dir_all(&dirs.root);
+    let _ = state::remove_tree(&dirs.root);
 
     let run_user = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
     let wl = bwrap::wayland_socket(&run_user);

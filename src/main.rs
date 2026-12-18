@@ -1097,6 +1097,12 @@ fn run_parsed(ra: RunArgs, learn_mode: bool) -> Result<i32, String> {
     } else {
         0
     };
+    #[cfg(not(target_os = "macos"))]
+    let learn_upper_before = if learn_mode && spec.home == HomeMode::OverlayPersist {
+        Some(state::upper_snapshot(&dirs.upper))
+    } else {
+        None
+    };
     let (compiled, _portals_guard) = compile_with_runtime(&spec, &dirs)?;
     let effective_home = compiled
         .home_label
@@ -1261,7 +1267,10 @@ fn run_parsed(ra: RunArgs, learn_mode: bool) -> Result<i32, String> {
         report.shadows = shadows;
         #[cfg(not(target_os = "macos"))]
         if effective_home == "overlay-persist" {
-            report.upper_writes = state::upper_top(&dirs.upper, 8);
+            if let Some(before) = &learn_upper_before {
+                let after = state::upper_snapshot(&dirs.upper);
+                report.upper_writes = state::upper_top_diff(before, &after, 8);
+            }
         }
         learn::print_report(&report, &app_name, &spec.profile, code);
     }
